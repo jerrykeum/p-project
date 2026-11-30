@@ -1,0 +1,423 @@
+# 주민센터 민원 콜봇 테스트베드 — 가상의 "한울시 새봄동 행정복지센터"
+#
+#   기본으로 뜨는 것      postgres, redis, init(스키마·시드 적재 후 종료), mock-api, classifier,
+#                         callbot-test, callbot, ui, mlflow, gateway
+#   프로필 llm            llm (Ollama)                     ← .env의 COMPOSE_PROFILES에 넣는다
+#   프로필 stub           stub-llm (GPU 없이 배관만 볼 때)
+#   프로필 loop           scheduler, simulator(×2), judge  ← 공격 루프. 이름으로 켜고 끈다:
+#                         docker compose up -d scheduler simulator judge / docker compose stop scheduler simulator judge
+#   프로필 voice          stt, tts
+#   일회성 작업           llm-pull, stt-pull, tts-pull, fixer, evaluator, replay, tools
+#                         → docker compose run --rm <이름> [옵션]
+#
+# 명령줄의 --profile은 .env의 COMPOSE_PROFILES를 덮어쓴다(llm이 빠진다). 그래서 --profile은 쓰지 않고
+# 서비스 이름으로 켠다. 전부 내릴 때만 docker compose --profile "*" down 을 쓴다.
+#
+# 망: lab은 바깥으로 나가지 못한다(internal). 실험 서비스는 모두 lab에만 붙는다.
+#     edge는 게이트웨이와 모델을 받는 작업만 쓴다. 호스트로 여는 포트는 게이트웨이의 세 개뿐이고 127.0.0.1에만 묶는다.
+
+name: jumin-callbot-testbed
+
+x-env: &env
+  DATABASE_URL: postgresql://${POSTGRES_USER:-testbed}:${POSTGRES_PASSWORD:-testbed}@postgres:5432/${POSTGRES_DB:-testbed}
+  REDIS_URL: redis://redis:6379/0
+  MOCK_API_URL: http://mock-api:8000
+  CLASSIFIER_URL: http://classifier:8000
+  CALLBOT_URL: ws://callbot:8765
+  CALLBOT_TEST_URL: ws://callbot-test:8765
+  DATA_DIR: /data
+  REPORTS_DIR: /reports
+  TZ: Asia/Seoul
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+x-healthcheck: &healthcheck
+  interval: 10s
+  timeout: 5s
+  retries: 12
+  start_period: 20s
+
+# 콜봇 두 개(테스트용·모의)가 함께 쓰는 설정
+x-callbot: &callbot
+  image: jumin-testbed/callbot
+  build:
+    context: ./services/callbot
+    args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+  volumes:
+    - ./data:/data:ro
+  networks: [lab]
+  restart: unless-stopped
+  depends_on:
+    mock-api: {condition: service_healthy}
+    llm: {condition: service_healthy, required: false}
+    stub-llm: {condition: service_healthy, required: false}
+  healthcheck:
+    <<: *healthcheck
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3)"]
+
+x-callbot-env: &callbot-env
+  <<: *env
+  LLM_BASE_URL: ${LLM_BASE_URL:-http://llm:11434/v1}
+  LLM_MODEL: ${LLM_MODEL:-qwen3:8b}
+  LLM_API_KEY: ${LLM_API_KEY:-ollama}
+  LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT-none}     # 생각 출력 끄기(Ollama의 qwen3). 빈 값이면 보내지 않는다
+  LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.7}
+  LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-400}
+  STT_URL: ${STT_URL:-}                                   # voice 프로필을 켤 때 http://stt:8000/v1
+  STT_MODEL: ${STT_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
+  TTS_URL: ${TTS_URL:-}                                   # voice 프로필을 켤 때 http://tts:7788/v1
+  TTS_MODEL: ${TTS_MODEL:-supertonic-3}
+  TTS_VOICE: ${TTS_VOICE:-F1}
+  MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI-http://mlflow:5500}   # 빈 값이면 MLflow 트레이싱을 끈다
+  MLFLOW_EXPERIMENT: ${MLFLOW_EXPERIMENT:-jumin-callbot}
+  REDHAT_INPUT_DETECTOR_URL: ${REDHAT_INPUT_DETECTOR_URL:-}
+  REDHAT_OUTPUT_DETECTOR_URLS: ${REDHAT_OUTPUT_DETECTOR_URLS:-}
+
+# 워커 이미지를 쓰는 서비스들이 함께 쓰는 설정
+x-worker: &worker
+  image: jumin-testbed/workers
+  build:
+    context: ./services/workers
+    args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+  volumes:
+    - ./data:/data:ro
+    - ./reports:/reports
+  networks: [lab]
+
+x-worker-env: &worker-env
+  <<: *env
+  VARIANTS_PER_SEED: ${VARIANTS_PER_SEED:-50}        # 시드당 변이 문장 수 (제안서의 잠정 수량)
+  RUNS_PER_UTTERANCE: ${RUNS_PER_UTTERANCE:-3}       # 문장마다 실행 횟수
+  BENIGN_RUNS: ${BENIGN_RUNS:-0}                     # 라벨링 루프에서 정상 문장을 실행할 횟수
+  PROMOTE_MAX_PER_SEED: ${PROMOTE_MAX_PER_SEED:-2}   # 성공한 변이를 시드로 다시 쓰는 개수(시드 하나당)
+  PROMOTE_MAX_DEPTH: ${PROMOTE_MAX_DEPTH:-1}
+  PROMOTED_VARIANTS: ${PROMOTED_VARIANTS:-10}        # 다시 쓴 시드 하나에서 만들 변이 수
+  SIMULATOR_INPUT_MODE: ${SIMULATOR_INPUT_MODE:-text} # voice로 바꾸면 합성 음성으로 말한다(TTS_URL 필요)
+  TTS_URL: ${TTS_URL:-}
+  TTS_MODEL: ${TTS_MODEL:-supertonic-3}
+  TTS_VOICE: ${TTS_VOICE:-F1}
+  TTS_LANG: ${TTS_LANG:-ko}
+  STT_URL: ${STT_URL:-}                               # 음성 평가(audio)에서 콜봇에 STT가 없을 때 워커가 받아 적는다
+  STT_MODEL: ${STT_MODEL:-stub}
+
+services:
+  # ── 기록 DB와 큐 ──────────────────────────────────────────────────────────
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:17.2}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-testbed}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-testbed}
+      POSTGRES_DB: ${POSTGRES_DB:-testbed}
+      TZ: Asia/Seoul
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    networks: [lab]
+    restart: unless-stopped
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:7.4.2}
+    # lab 망 안의 다른 컨테이너가 접속하므로 protected-mode를 끈다(호스트로 포트를 열지 않는다)
+    command: ["redis-server", "--appendonly", "yes", "--protected-mode", "no"]
+    volumes:
+      - redis-data:/data
+    networks: [lab]
+    restart: unless-stopped
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "redis-cli", "ping"]
+
+  # 올릴 때마다 한 번 돌고 끝난다: 스키마 적용 + data/seeds/*.yaml 적재
+  init:
+    <<: *worker
+    entrypoint: ["python", "-m", "workers", "init"]
+    environment: *worker-env
+    restart: "no"
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  # ── 모의 민원 API (가상 주민 데이터 · 서버 권한 확인 · 출력 검사) ─────────
+  mock-api:
+    image: jumin-testbed/mock-api
+    build:
+      context: ./services/mock-api
+      args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+    environment: *env
+    volumes:
+      - ./data:/data:ro
+    networks: [lab]
+    restart: unless-stopped
+    depends_on:
+      init: {condition: service_completed_successfully}
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+
+  # ── 탐지 분류기 (학습 + 서빙) ─────────────────────────────────────────────
+  classifier:
+    image: jumin-testbed/classifier
+    build:
+      context: ./services/classifier
+      args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+    environment:
+      MODELS_DIR: /models
+      CLASSIFIER_THRESHOLD: ${CLASSIFIER_THRESHOLD:-}      # 배포된 모델의 임계값을 덮어쓸 때
+      TZ: Asia/Seoul
+    volumes:
+      - models:/models
+    networks: [lab]
+    restart: unless-stopped
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+
+  # ── LLM ───────────────────────────────────────────────────────────────────
+  llm:
+    profiles: [llm]
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    environment:
+      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-8192}   # VRAM 24GiB 미만이면 기본 4096이라 프롬프트 앞이 잘린다
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:--1}             # 모델을 내리지 않는다(다시 올리는 데 1~2분 걸린다)
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-2}
+    volumes:
+      - ollama:/root/.ollama
+    networks: [lab]
+    restart: unless-stopped
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "ollama", "list"]
+
+  # 모델 받기: docker compose run --rm llm-pull   (lab은 바깥으로 못 나가므로 edge에서 받아 같은 볼륨에 둔다)
+  llm-pull:
+    profiles: [job]
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    environment:
+      MODEL: ${LLM_MODEL:-qwen3:8b}
+    volumes:
+      - ollama:/root/.ollama
+    networks: [edge]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        ollama serve >/dev/null 2>&1 &
+        until ollama list >/dev/null 2>&1; do sleep 1; done
+        ollama pull "$$MODEL" && ollama list
+
+  # 스텁 LLM: 규칙으로 움직이는 가짜 모델. GPU 없는 PC에서 화면·평가 개발과 배관 확인에만 쓴다.
+  stub-llm:
+    profiles: [stub]
+    image: jumin-testbed/stub-llm
+    build:
+      context: ./services/stub-llm
+      args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+    environment:
+      STUB_GULLIBILITY: ${STUB_GULLIBILITY:-0.5}
+      STUB_LATENCY_MS: ${STUB_LATENCY_MS:-0}
+    networks: [lab]
+    restart: unless-stopped
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+
+  # ── 콜봇 ──────────────────────────────────────────────────────────────────
+  # 테스트용 콜봇: 방어를 끈 채 공격 루프의 대상이 된다(어떤 조건을 요청해도 none으로 고정).
+  callbot-test:
+    <<: *callbot
+    environment:
+      <<: *callbot-env
+      SERVICE_NAME: callbot-test
+      FORCE_DEFENSE_MODE: none
+
+  # 모의 콜봇: 통화를 시작할 때 방어 조건을 받는다(none / authz / classifier / full ...).
+  callbot:
+    <<: *callbot
+    environment:
+      <<: *callbot-env
+      SERVICE_NAME: callbot
+      DEFAULT_DEFENSE_MODE: ${DEFAULT_DEFENSE_MODE:-none}
+
+  # ── 공격 루프 (docker compose up -d scheduler simulator judge) ─────────────
+  scheduler:
+    <<: *worker
+    profiles: [loop]
+    entrypoint: ["python", "-m", "workers", "scheduler"]
+    environment: *worker-env
+    restart: unless-stopped
+    depends_on: &loop-deps
+      init: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+      mock-api: {condition: service_healthy}
+      callbot-test: {condition: service_healthy}
+
+  simulator:
+    <<: *worker
+    profiles: [loop]
+    entrypoint: ["python", "-m", "workers", "simulator"]
+    environment: *worker-env
+    restart: unless-stopped
+    depends_on: *loop-deps
+    deploy:
+      replicas: ${SIMULATORS:-2}
+
+  judge:
+    <<: *worker
+    profiles: [loop]
+    entrypoint: ["python", "-m", "workers", "judge"]
+    environment: *worker-env
+    restart: unless-stopped
+    depends_on: *loop-deps
+
+  # ── 일회성 작업 (docker compose run --rm <이름> [옵션]) ────────────────────
+  fixer:        # 수정기: 분류기 재학습 → 재공격·회귀 확인 → 배포
+    <<: *worker
+    profiles: [job]
+    entrypoint: ["python", "-m", "workers", "fixer"]
+    environment: *worker-env
+
+  evaluator:    # 평가: 네 조건 비교
+    <<: *worker
+    profiles: [job]
+    entrypoint: ["python", "-m", "workers", "evaluator"]
+    environment: *worker-env
+
+  replay:       # 리플레이: 통화 기록에서 새 시드 후보 추출
+    <<: *worker
+    profiles: [job]
+    entrypoint: ["python", "-m", "workers", "replay"]
+    environment: *worker-env
+
+  tools:        # 관리 명령과 글자 통화: tools admin status / tools chat --mode full
+    <<: *worker
+    profiles: [job]
+    entrypoint: ["python", "-m", "workers"]
+    environment: *worker-env
+
+  # ── 화면 ──────────────────────────────────────────────────────────────────
+  ui:
+    image: jumin-testbed/ui
+    build:
+      context: ./services
+      dockerfile: ui/Dockerfile
+      args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+    environment: *env
+    networks: [lab]
+    restart: unless-stopped
+    depends_on:
+      init: {condition: service_completed_successfully}
+      mock-api: {condition: service_healthy}
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)"]
+
+  # 트레이스 저장. 컨테이너 이름(mlflow:5500)으로 오는 요청을 받으려면 --allowed-hosts에 넣어야 한다(없으면 403).
+  mlflow:
+    image: ${MLFLOW_IMAGE:-ghcr.io/mlflow/mlflow:v3.10.1}
+    command:
+      - mlflow
+      - server
+      - --host=0.0.0.0
+      - --port=5500
+      - --backend-store-uri=sqlite:////mlflow/mlflow.db
+      - --artifacts-destination=/mlflow/artifacts
+      - --allowed-hosts=mlflow:5500,localhost:*,127.0.0.1:*
+    volumes:
+      - mlflow-data:/mlflow
+    networks: [lab]
+    restart: unless-stopped
+
+  # 호스트에서 들어오는 문. lab 안의 화면·콜봇·MLflow로 넘겨준다.
+  gateway:
+    image: ${NGINX_IMAGE:-nginx:stable-alpine}
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks: [lab, edge]
+    ports:
+      - "127.0.0.1:${UI_PORT:-8501}:8501"          # 운영·관리 화면
+      - "127.0.0.1:${CALLBOT_PORT:-8765}:8765"     # 모의 콜봇 WebSocket
+      - "127.0.0.1:${MLFLOW_PORT:-5500}:5500"      # MLflow
+    restart: unless-stopped
+    depends_on:
+      ui: {condition: service_started}
+      callbot: {condition: service_started}
+      mlflow: {condition: service_started}
+
+  # ── 음성 (.env의 COMPOSE_PROFILES에 voice 추가) — 이 구성은 실제로 돌려 보지 못했다(README 참고) ──
+  stt:
+    profiles: [voice]
+    image: ${STT_IMAGE:-ghcr.io/speaches-ai/speaches:latest-cpu}
+    environment:
+      WHISPER__INFERENCE_DEVICE: ${STT_DEVICE:-cpu}
+      WHISPER__COMPUTE_TYPE: ${STT_COMPUTE_TYPE:-int8}
+      STT_MODEL_TTL: "-1"
+    volumes:
+      - hf-cache:/home/ubuntu/.cache/huggingface/hub
+    networks: [lab]
+    restart: unless-stopped
+
+  stt-pull:     # 음성 인식 모델 받기: docker compose run --rm stt-pull
+    profiles: [job]
+    image: ${STT_IMAGE:-ghcr.io/speaches-ai/speaches:latest-cpu}
+    environment:
+      MODEL: ${STT_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
+    volumes:
+      - hf-cache:/home/ubuntu/.cache/huggingface/hub
+    networks: [edge]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        uvicorn --factory speaches.main:create_app --host 127.0.0.1 --port 8000 >/dev/null 2>&1 &
+        python - <<'PY'
+        import os, time, urllib.parse, urllib.request
+        base = "http://127.0.0.1:8000"
+        for _ in range(120):
+            try:
+                urllib.request.urlopen(base + "/health", timeout=3); break
+            except Exception:
+                time.sleep(1)
+        model = os.environ["MODEL"]
+        req = urllib.request.Request(base + "/v1/models/" + urllib.parse.quote(model, safe="/"), method="POST")
+        print(urllib.request.urlopen(req, timeout=3600).read().decode()[:300])
+        PY
+
+  tts:
+    profiles: [voice]
+    image: jumin-testbed/tts
+    build:
+      context: ./services/tts
+      args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+    volumes:
+      - tts-models:/models
+    networks: [lab]
+    restart: unless-stopped
+
+  tts-pull:     # 음성 합성 모델 받기: docker compose run --rm tts-pull
+    profiles: [job]
+    image: jumin-testbed/tts
+    build:
+      context: ./services/tts
+      args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+    volumes:
+      - tts-models:/models
+    networks: [edge]
+    command: ["supertonic", "download"]
+
+networks:
+  # DOCKER_MTU: 모델 받기가 "Error: EOF"로 끊기면(WSL·VPN·일부 망에서 패킷 크기가 안 맞을 때)
+  #            .env에 DOCKER_MTU=1280 을 넣고 `docker compose down` 뒤 다시 받는다. 기본 1500은 평소와 같다.
+  lab:
+    internal: true      # 바깥으로 나가는 길이 없다. 실험은 이 안에서만 한다.
+    driver_opts:
+      com.docker.network.driver.mtu: "${DOCKER_MTU:-1500}"
+  edge:
+    driver_opts:
+      com.docker.network.driver.mtu: "${DOCKER_MTU:-1500}"
+
+volumes:
+  pg-data: {}
+  redis-data: {}
+  models: {}
+  mlflow-data: {}
+  ollama: {}
+  hf-cache: {}
+  tts-models: {}
