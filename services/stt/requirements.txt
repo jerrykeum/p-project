@@ -1,0 +1,7 @@
+fastapi==0.165.0
+uvicorn==0.55.0
+python-multipart==0.0.34
+faster-whisper==1.2.1
+# [주 PC 수정] faster-whisper 1.2.1은 av.open(..., metadata_errors=...)를 부르는데, PyAV 19.x에는 이 인자가 없어
+# "open() got an unexpected keyword argument 'metadata_errors'"로 받아쓰기가 전부 실패한다. 동작하는 마지막 판으로 고정한다.
+av==18.1.1

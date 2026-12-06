@@ -1,0 +1,8 @@
+fastapi==0.165.0
+uvicorn==0.55.0
+websockets==17.4
+httpx==0.29.0
+numpy==2.5.5
+onnxruntime==1.32.0
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3
