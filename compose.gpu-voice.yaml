@@ -1,0 +1,19 @@
+# voice 프로필의 음성 인식(STT)도 GPU에서 돌릴 때 덧붙인다(VRAM 12GB급. 6GB급은 LLM만 GPU에 둔다).
+#   .env:  COMPOSE_FILE=compose.yaml;compose.gpu.yaml;compose.gpu-voice.yaml
+# 자체 STT 이미지를 CUDA=1로 빌드해 cuBLAS·cuDNN 9를 함께 넣는다(faster-whisper/CTranslate2가 쓴다).
+services:
+  stt:
+    build:
+      context: ./services/stt
+      args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}", CUDA: "1"}
+    image: jumin-testbed/stt-cuda
+    environment:
+      STT_DEVICE: cuda
+      STT_COMPUTE_TYPE: ${STT_COMPUTE_TYPE_GPU:-float16}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

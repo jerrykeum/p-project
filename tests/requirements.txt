@@ -1,0 +1,14 @@
+# 단위 시험용(도커 밖, 파이썬 3.12):  pip install -r tests/requirements.txt  →  python -m pytest tests
+pytest==9.2.0
+fastapi==0.165.0
+python-multipart==0.0.34
+httpx==0.29.0
+pyyaml==6.0.4
+psycopg[binary]==3.3.9
+psycopg-pool==3.3.3
+redis==8.2.0
+websockets==17.4
+scikit-learn==1.9.1
+numpy==2.5.5
+joblib==1.6.0
+onnxruntime==1.32.0      # 실시간 통화의 Silero VAD·Smart Turn 시험(모델 파일이 있을 때만)

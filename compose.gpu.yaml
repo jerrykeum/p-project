@@ -1,0 +1,12 @@
+# NVIDIA GPU가 있는 PC에서 덧붙인다: LLM을 GPU에서 돌린다.
+#   .env:  COMPOSE_FILE=compose.yaml;compose.gpu.yaml
+# 확인:   docker compose exec llm ollama ps   → PROCESSOR가 "100% GPU"
+services:
+  llm:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

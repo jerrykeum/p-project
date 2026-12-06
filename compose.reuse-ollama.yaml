@@ -1,0 +1,10 @@
+# 예전 테스트베드(callbot-testbed)에서 받아 둔 LLM 모델을 다시 받지 않고 쓴다.
+#   1) 예전 볼륨 이름 찾기:   docker volume ls | findstr ollama
+#   2) .env에 적기:           OLLAMA_VOLUME=<찾은 이름>
+#   3) .env의 COMPOSE_FILE 끝에 ;compose.reuse-ollama.yaml 을 붙인다
+# 이렇게 하면 llm-pull을 돌릴 필요가 없다. 두 테스트베드가 같은 볼륨을 함께 쓰게 되므로,
+# 한쪽에서 `docker compose down -v` 를 하면 모델이 지워진다는 점만 주의한다.
+volumes:
+  ollama:
+    external: true
+    name: ${OLLAMA_VOLUME:?.env에 OLLAMA_VOLUME=<예전 볼륨 이름> 을 적어 주세요}
