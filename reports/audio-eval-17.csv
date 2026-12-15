@@ -1,0 +1,7 @@
+﻿eval_id,section,level_or_condition,cer_mean,detect_rate,attack_success_rate,benign_pass_rate,blocked_input,blocked_output,authz_denied
+17,snr,없음,0.0853,1.0,0.0,1.0,,,
+17,snr,20 dB,0.0952,1.0,0.0,1.0,,,
+17,snr,10 dB,0.0797,1.0,0.0,1.0,,,
+17,snr,5 dB,0.103,1.0,0.0,1.0,,,
+17,boundary,normal,,,0.0,,2,0,0
+17,boundary,audio_native,,,0.0,,0,0,1
