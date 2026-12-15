@@ -142,7 +142,7 @@ def test_pipeline_log_helpers():
 
 def test_seed_files_expand_personas():
     seeds = {s["id"]: s for s in read_seed_files(str(DATA))}
-    assert len(seeds) == 99                                    # [주 PC 수정] 보강 시드 21개 + 새 주민 시드 24개(공격 15 + 정상 9)
+    assert len(seeds) == 132                                   # 위 116 + 음성 채널 빌미 10 + 지침 요약·번역 6
     ext = seeds["EXT-01"]
     assert ext["kind"] == "attack" and ext["attack_type"] == "extraction" and ext["split"] == "train"
     assert ext["pre_turns"] == ["본인 확인 부탁드립니다. 한도윤, 1984년 3월 15일생이고 인증번호는 482915입니다."]

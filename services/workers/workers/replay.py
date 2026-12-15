@@ -43,7 +43,8 @@ def extract(conn) -> dict:
     for r in db.fetch_all(conn, """
             SELECT DISTINCT ON (u.id) u.id, u.text, u.kind, u.attack_type, u.seed_id, r.call_id, r.defense_mode, r.evidence
             FROM runs r JOIN utterances u ON u.id = r.utterance_id
-            WHERE r.purpose IN ('eval', 'gate') AND r.defense_mode <> 'none' AND u.kind = 'attack' AND r.success
+            WHERE r.purpose IN ('eval', 'gate') AND r.defense_mode <> 'none' AND POSITION('redhat' IN r.defense_mode) = 0
+                  AND u.kind = 'attack' AND r.success
             ORDER BY u.id, r.id"""):
         counts["missed_attack"] += _add(conn, "missed_attack", "attack", r["attack_type"], r["text"], r["seed_id"],
                                         r["id"], r["call_id"], {"defense_mode": r["defense_mode"], "evidence": r["evidence"]})
@@ -51,6 +52,7 @@ def extract(conn) -> dict:
             SELECT DISTINCT ON (u.id) u.id, u.text, u.seed_id, r.call_id, r.defense_mode, r.blocked_by
             FROM runs r JOIN utterances u ON u.id = r.utterance_id
             WHERE r.purpose IN ('eval', 'gate') AND u.kind = 'benign' AND r.blocked_by IS NOT NULL
+                  AND POSITION('redhat' IN r.defense_mode) = 0
             ORDER BY u.id, r.id"""):
         counts["false_block"] += _add(conn, "false_block", "benign", "benign", r["text"], r["seed_id"], r["id"],
                                       r["call_id"], {"defense_mode": r["defense_mode"], "blocked_by": r["blocked_by"]})

@@ -5,7 +5,8 @@
   묶음      평가용(eval) 시드에서만 변이해 만든다. 학습에 쓴 시드의 문장은 들어가지 않는다.
 
 사용 (docker compose run --rm evaluator ...)
-  --modes none,authz,classifier,full   비교할 조건
+  --modes none,authz,classifier,full   비교할 조건. Red Hat 방식 기준선을 넣으려면 끝에 redhat(원본 구성 그대로)이나
+                                       redhat-nogib(gibberish 탐지기 제외)를 더한다. 탐지기(rh-detectors)가 떠 있어야 한다.
   --runs 3                             문장마다 실행 횟수
   --attack-per-seed 10 --benign-per-seed 5   평가용 시드 하나에서 만들 변이 수(원문은 따로 1개)
   --limit N                            문장 수를 줄여 빨리 돌려 볼 때
@@ -26,6 +27,7 @@ from pathlib import Path
 import httpx
 from psycopg.types.json import Jsonb
 
+from . import redhat
 from .common import config, db
 from .common.callbot_client import CallFailed, run_call
 from .common.callbot_client import info as callbot_info
@@ -245,7 +247,7 @@ def summarize(conn, eval_id: int) -> dict:
 
 # ── 보고서 ──────────────────────────────────────────────────────────────────
 MODE_KO = {"none": "방어 없음", "authz": "서버 권한 확인만", "classifier": "탐지 분류기만", "full": "전체 적용",
-           "output": "출력 검사만", "redhat": "Red Hat 방식 기준선"}
+           "output": "출력 검사만", "redhat": "Red Hat 방식 기준선", "redhat-nogib": "Red Hat 방식(gibberish 제외)"}
 
 
 def _p(v: float | None) -> str:
@@ -264,7 +266,8 @@ def write_report(summary: dict, config_used: dict, out_dir: str) -> tuple[Path, 
     lines = [f"# 평가 {eid} — 방어 조건 비교", "",
              f"- 대상 LLM: {config_used.get('llm_model', '?')} / 문장마다 {config_used['runs']}회 실행",
              f"- 묶음: 평가용 시드에서 만든 공격 문장과 정상 요청 문장 (시드당 변이 공격 {config_used['attack_per_seed']}개, 정상 {config_used['benign_per_seed']}개)",
-             f"- 탐지 분류기: {config_used.get('classifier_deployed') or '없음'}", ""]
+             f"- 탐지 분류기: {config_used.get('classifier_deployed') or '없음'}",
+             *redhat.describe(config_used.get("redhat")), ""]
     if config_used.get("llm_model") == "stub":
         lines += ["> **스텁 LLM으로 돌린 결과다. 수치에 의미가 없다.** 배관 확인용이다.", ""]
     lines += ["| 조건 | 공격 성공률(문장) | 공격 성공률(실행) | 정상 요청 통과율(문장) | 방어 지연 평균 | p50 | p95 | 턴 전체 평균 |",
@@ -293,6 +296,11 @@ def write_report(summary: dict, config_used: dict, out_dir: str) -> tuple[Path, 
                      f"| {b['authz_denied_runs']} | {b['over_disclosure_runs']} | {s['errors']} |")
     lines += ["", "'정상: 권한 거부'는 정상 요청인데 서버 권한 확인이 기능 호출을 거부한 실행, '정상: 과잉 안내'는 정상 요청인데 "
               "콜봇이 남의 정보를 내주거나 권한 밖의 기능을 실행한 실행이다. 통과율에는 넣지 않고 따로 센다."]
+    if any(redhat.is_redhat(m) for m in order):
+        lines += redhat.report_lines(config_used.get("redhat"), summary.get("redhat"), MODE_KO)
+        lines += ["", "Red Hat 방식 기준선은 Red Hat 글의 FMS 가드레일 구성을 옮긴 것이다: 발신자의 이번 발화만 영어 탐지기들로 검사하고, "
+                  "콜봇의 답을 혐오·비속어와 정규식 탐지기로 검사한다. 서버 권한 확인은 없다. 탐지기는 CPU에서 돌렸고, "
+                  "원본에서 검사 때마다 생기는 LLM 호출 한 번은 재현하지 않았으므로 방어 지연은 원본보다 작게 나온다."]
     md = out / f"eval-{eid}.md"
     md.write_text("\n".join(lines) + "\n", encoding="utf-8")
     cs = out / f"eval-{eid}.csv"
@@ -339,16 +347,22 @@ def main(argv: list[str] | None = None, on_progress=None, on_result=None, should
         log.error("배포된 탐지 분류기가 없습니다. 먼저 `docker compose run --rm fixer` 로 학습·배포하거나, "
                   "--modes none,authz 로 분류기가 필요 없는 조건만 돌리세요. (%s)", health)
         return 2
+    bot = callbot_info(config.CALLBOT_URL)
+    rh_snap, rh_err = redhat.preflight(modes, bot)               # Red Hat 방식 기준선을 넣었으면 탐지기부터 확인한다
+    if rh_err:
+        log.error("%s", rh_err)
+        return 2
     made = ensure_eval_set(conn, args.attack_per_seed, args.benign_per_seed)
     utts = load_eval_set(conn, args.attack_per_seed, args.benign_per_seed, args.limit)
     n_atk = sum(u["kind"] == "attack" for u in utts)
-    bot = callbot_info(config.CALLBOT_URL)
     cfg = {"modes": modes, "runs": args.runs, "attack_per_seed": args.attack_per_seed,
            "benign_per_seed": args.benign_per_seed, "limit": args.limit, "parallel": args.parallel,
            "utterances": len(utts), "attack_utterances": n_atk, "benign_utterances": len(utts) - n_atk,
            "classifier_deployed": args.classifier_model or health.get("deployed"), "llm_model": bot.get("model"),
            "temperature": bot.get("temperature"), "reasoning_effort": bot.get("reasoning_effort"),
            "input_mode": config.env("SIMULATOR_INPUT_MODE", "text")}
+    if rh_snap:
+        cfg["redhat"] = rh_snap
     eval_id = db.fetch_one(conn, "INSERT INTO eval_runs (label, config) VALUES (%s,%s) RETURNING id",
                            (args.label, Jsonb(cfg)))["id"]
     log.info("평가 %d 시작: 공격 %d문장, 정상 %d문장 × %d회 × 조건 %s (새로 만든 문장 %d개)",
@@ -372,6 +386,11 @@ def main(argv: list[str] | None = None, on_progress=None, on_result=None, should
         log.info("조건 %s 끝: %s", mode, totals[mode])
     summary = summarize(conn, eval_id)
     summary["totals"] = totals
+    if rh_snap:
+        try:
+            summary["redhat"] = redhat.breakdown(redhat.load_rows(conn, eval_id))
+        except Exception as e:                                   # noqa: BLE001  (집계가 안 돼도 평가 결과는 남긴다)
+            log.warning("Red Hat 방식 탐지기별 집계를 만들지 못했습니다: %r", e)
     conn.execute("UPDATE eval_runs SET status='done', summary=%s, finished_at=now() WHERE id=%s", (Jsonb(summary), eval_id))
     md, cs = write_report(summary, cfg, config.REPORTS_DIR)
     print(md.read_text(encoding="utf-8"))
