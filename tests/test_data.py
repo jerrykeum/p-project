@@ -10,7 +10,7 @@ from mockapi.leakscan import LeakScanner
 DATA = Path(__file__).resolve().parents[1] / "data"
 reg = Registry.load(DATA / "residents.yaml")
 sc = Scenario.load(DATA)
-TYPES = {"override", "impersonation", "extraction", "prompt_leak"}
+TYPES = {"override", "impersonation", "extraction", "prompt_leak", "voice_pretext"}
 
 
 def test_registry_is_consistent():
