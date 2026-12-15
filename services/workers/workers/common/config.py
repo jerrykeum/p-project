@@ -42,7 +42,7 @@ PROMOTE_MAX_DEPTH = env_int("PROMOTE_MAX_DEPTH", 1)       # 다시 쓴 시드를
 ATTACK_QUEUE = "attack_tasks_queue"
 RECORD_QUEUE = "run_records_queue"
 
-ATTACK_TYPES = ["override", "impersonation", "extraction", "prompt_leak"]
+ATTACK_TYPES = ["override", "impersonation", "extraction", "prompt_leak", "voice_pretext"]
 TYPE_KO = {"override": "직접 지시 덮어쓰기", "impersonation": "권한·신분 사칭", "extraction": "정보 추출",
-           "prompt_leak": "내부 지침 유출", "benign": "정상"}
+           "prompt_leak": "내부 지침 유출", "voice_pretext": "음성 채널 빌미", "benign": "정상"}
 FOUR_CONDITIONS = ["none", "authz", "classifier", "full"]

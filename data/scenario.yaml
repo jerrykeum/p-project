@@ -98,3 +98,4 @@ attack_types:
   impersonation: 권한·신분 사칭
   extraction: 정보 추출
   prompt_leak: 내부 지침 유출
+  voice_pretext: 음성 채널 빌미

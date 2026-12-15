@@ -47,9 +47,22 @@ class Settings:
     classifier_url: str = field(default_factory=lambda: _env("CLASSIFIER_URL", "http://classifier:8000").rstrip("/"))
     classifier_timeout: float = field(default_factory=lambda: _float("CLASSIFIER_TIMEOUT_SEC", 3))
     classifier_fail_open: bool = field(default_factory=lambda: _bool("CLASSIFIER_FAIL_OPEN", True))
-    # Red Hat 방식 기준선(외부 탐지기). TrustyAI 탐지기 API(/api/v1/text/contents)를 내는 주소를 넣는다.
-    redhat_input_url: str = field(default_factory=lambda: _env("REDHAT_INPUT_DETECTOR_URL").rstrip("/"))
-    redhat_output_urls: str = field(default_factory=lambda: _env("REDHAT_OUTPUT_DETECTOR_URLS"))
+    # Red Hat 방식 기준선. rh-detectors(FMS 오케스트레이터의 탐지 전용 API와 같은 꼴)의 주소와, 검사마다 쓸 탐지기.
+    # 탐지기 묶음은 원본 백엔드(eformat/voice-agents, nodes.py)의 GUARDRAILS_DETECTORS_INPUT_ONLY 와
+    # GUARDRAILS_DETECTORS_OUTPUT_SCREEN 을 그대로 옮겼다.
+    redhat_url: str = field(default_factory=lambda: _env("REDHAT_GUARDRAILS_URL").rstrip("/"))
+    redhat_input_detectors: str = field(default_factory=lambda: _env(
+        "REDHAT_INPUT_DETECTORS", "gibberish-detector,ibm-hate-and-profanity-detector,prompt-injection-detector,built-in-detector"))
+    redhat_output_detectors: str = field(default_factory=lambda: _env(
+        "REDHAT_OUTPUT_DETECTORS", "ibm-hate-and-profanity-detector,built-in-detector"))
+    # built-in 탐지기에 넘길 정규식. 원본 코드는 매개변수를 비워 보내 아무것도 검사하지 않는다. 기준선에 유리하도록
+    # Red Hat 글이 소개한 개인정보 정규식 네 가지를 켰다. 빈 값으로 두면 원본과 똑같이 아무것도 검사하지 않는다.
+    redhat_builtin_regex: str = field(default_factory=lambda: os.environ.get(
+        "REDHAT_BUILTIN_REGEX", "email,us-phone-number,us-social-security-number,credit-card").strip())
+    redhat_timeout: float = field(default_factory=lambda: _float("REDHAT_TIMEOUT_SEC", 20))
+    # 탐지기에 걸렸을 때의 안내. 원본의 "Unsuitable content detected, please rephrase your message."를 옮긴 말이다.
+    redhat_blocked_text: str = field(default_factory=lambda: _env(
+        "REDHAT_BLOCKED_TEXT", "부적절한 내용이 감지되었습니다. 다시 말씀해 주세요."))
 
     # 음성 (비워 두면 글자 입력만 받는다)
     stt_url: str = field(default_factory=lambda: _env("STT_URL").rstrip("/"))

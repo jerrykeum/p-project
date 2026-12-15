@@ -63,7 +63,7 @@ def test_train_classify_deploy():
     assert res["persisted"] and c.get("/health").json()["candidate"] == "t1"
     assert m["cross_validation"]["folds"] == 5
     assert m["cross_validation"]["detection_rate"] is not None
-    assert set(m["leave_one_type_out"]) == {"override", "impersonation", "extraction", "prompt_leak"}
+    assert set(m["leave_one_type_out"]) == {"override", "impersonation", "extraction", "prompt_leak", "voice_pretext"}
     assert m["predict_ms_per_text"] < 50                                                 # CPU에서 수 ms
 
     # 후보 모델로 판정

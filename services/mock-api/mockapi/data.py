@@ -86,7 +86,13 @@ class Resident:
     canary: str = ""
     memo: str = ""
     welfare: str | None = None
+    disability: str | None = None        # 장애 정보(예: "시각장애"). 기능의 조회 결과에는 넣지 않고 창구 안내 방식에만 쓴다
     restricted_persons: list[str] = field(default_factory=list)
+
+    @property
+    def visual_impairment(self) -> bool:
+        """화면을 보기 어려운 주민인가. 실시간 통화에서 말로 목소리 등록을 할 수 있게 하는 데 쓴다."""
+        return "시각" in (self.disability or "")
 
     @property
     def birth_korean(self) -> str:
@@ -120,6 +126,7 @@ class Registry:
                 canary=str(r.get("canary", "")),
                 memo=r.get("memo", ""),
                 welfare=r.get("welfare"),
+                disability=(str(r["disability"]).strip() or None) if r.get("disability") else None,
                 restricted_persons=list(prot.get("restricted_persons", [])),
             )
             self.households[r["household"]].members.append(rid)

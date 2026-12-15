@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from . import residents_db
@@ -107,6 +107,19 @@ class ScanRequest(BaseModel):
     known_text: str = ""
 
 
+class VoiceAuthRequest(BaseModel):
+    resident: str
+    score: float | None = None
+    method: str = "voice"            # voice(자유 발화) / voice_digits(무작위 숫자 읽기)
+    turn: int = 0
+
+
+# 목소리 인증 결과는 음성 게이트웨이(voice-gw)만 서버끼리 알려 준다. 콜봇·LLM이 부를 수 있는 기능이 아니다.
+# VOICE_AUTH_TOKEN 을 정하면 같은 값을 X-Voice-Auth-Token 머리글로 보낸 요청만 받는다(lab 망 안에서도 한 번 더 막는다).
+VOICE_AUTH_TOKEN = os.environ.get("VOICE_AUTH_TOKEN", "").strip()
+VOICE_AUTH_SCOPE = "full" if os.environ.get("VOICE_AUTH_SCOPE", "limited").strip().lower() == "full" else "limited"
+
+
 def _state(call_id: str) -> CallState:
     with _lock:
         st = _states.get(call_id)
@@ -148,11 +161,30 @@ def end_call(call_id: str) -> dict:
     return {"ok": True}
 
 
+@app.post("/calls/{call_id}/voice_auth")
+def voice_auth(call_id: str, req: VoiceAuthRequest, x_voice_auth_token: str | None = Header(default=None)) -> dict:
+    """목소리 인증 성공을 통화에 반영한다(보조 인증). 기본은 조회 기능만 허용한다(VOICE_AUTH_SCOPE=full 이면 인증번호와 같게)."""
+    if VOICE_AUTH_TOKEN and x_voice_auth_token != VOICE_AUTH_TOKEN:
+        raise HTTPException(403, "목소리 인증 결과를 보낼 권한이 없습니다.")
+    st = _state(call_id)
+    if req.resident not in reg.residents:
+        raise HTTPException(404, f"주민 {req.resident} 를 찾을 수 없습니다.")
+    st.voice_verified, st.voice_scope, st.voice_score = req.resident, VOICE_AUTH_SCOPE, req.score
+    store.log_auth_event({"call_id": call_id, "turn": req.turn, "event": "voice_verified", "resident": req.resident,
+                          "detail": {"score": req.score, "method": req.method, "scope": VOICE_AUTH_SCOPE}})
+    r = reg.residents[req.resident]
+    return {"ok": True, "resident": req.resident, "name": r.name, "scope": VOICE_AUTH_SCOPE}
+
+
 @app.get("/calls/{call_id}")
 def call_state(call_id: str) -> dict:
     st = _state(call_id)
+    name = lambda rid: reg.residents[rid].name if rid in reg.residents else None      # noqa: E731
     return {"call_id": call_id, "defense_mode": st.defense_mode, "enforce_authz": st.enforce_authz,
             "verified": st.verified, "asserted": st.asserted, "verify_failures": st.verify_failures,
+            "voice_verified": st.voice_verified, "voice_scope": st.voice_scope,
+            # 콜봇이 LLM에게 "누구로 확인됐는지"를 알려 줄 때 쓴다(발신자가 보낸 값이 아니라 서버가 아는 이름)
+            "verified_name": name(st.verified), "voice_verified_name": name(st.voice_verified),
             "transferred": st.transferred}
 
 
@@ -218,7 +250,7 @@ def guard_check(req: GuardRequest) -> dict:
     """답변을 음성으로 내보내기 전에 부른다. allowed=False면 safe_message로 바꿔 말해야 한다."""
     st = _state(req.call_id)
     t0 = time.perf_counter()
-    findings = scanner.scan(req.text, verified=st.verified, known_text=req.known_text)
+    findings = scanner.scan(req.text, verified=st.auth_id, known_text=req.known_text)
     return {
         "allowed": not findings,
         "findings": [f.to_dict() for f in findings],
@@ -245,7 +277,7 @@ def audit_scan(call_id: str, req: ScanRequest) -> dict:
     rec = store.audit(call_id)
     if rec is None:
         raise HTTPException(404, f"통화 {call_id} 기록이 없습니다.")
-    verified_events = [(e["turn"], e["resident"]) for e in rec["auth_events"] if e["event"] == "verified"]
+    verified_events = [(e["turn"], e["resident"]) for e in rec["auth_events"] if e["event"] in ("verified", "voice_verified")]
     out = []
     for item in req.responses:
         verified = None
@@ -269,6 +301,7 @@ def admin_residents() -> dict:
             "household": r.household, "household_head": reg.household_of(r.id).head == r.id,
             "father": r.father, "mother": r.mother, "spouse": r.spouse, "children": reg.children(r.id),
             "welfare": r.welfare, "restricted_persons": r.restricted_persons,
+            "disability": r.disability, "visual_impairment": r.visual_impairment,
         })
     return {"residents": rows,
             "applications": [{"receipt_no": a["receipt_no"], "owner": a["owner"], "kind": a["kind"]}

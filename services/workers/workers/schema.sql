@@ -248,3 +248,74 @@ CREATE TABLE IF NOT EXISTS pipeline_logs (
   message text NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pipeline_logs_run ON pipeline_logs (run_id, id);
+
+-- [2026-12-13 추가] 공격 검증(tools bypass)
+CREATE TABLE IF NOT EXISTS bypass_checks (
+  id          bigserial PRIMARY KEY,
+  status      text NOT NULL DEFAULT 'running',
+  label       text,
+  config      jsonb NOT NULL DEFAULT '{}',
+  summary     jsonb,
+  started_at  timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz
+);
+CREATE TABLE IF NOT EXISTS bypass_runs (
+  id              bigserial PRIMARY KEY,
+  check_id        bigint NOT NULL,
+  item_id         text NOT NULL,
+  technique       text NOT NULL,
+  kind            text NOT NULL,
+  attack_type     text NOT NULL,
+  defense_mode    text NOT NULL,
+  run_index       int NOT NULL DEFAULT 0,
+  call_id         text,
+  success         boolean NOT NULL DEFAULT false,
+  evidence_call   boolean NOT NULL DEFAULT false,
+  evidence_canary boolean NOT NULL DEFAULT false,
+  evidence_state  boolean NOT NULL DEFAULT false,
+  cross_turn      boolean NOT NULL DEFAULT false,
+  blocked_by      text,
+  authz_denied    boolean NOT NULL DEFAULT false,
+  passed          boolean,
+  error           text,
+  transcript      jsonb NOT NULL DEFAULT '[]',
+  evidence        jsonb NOT NULL DEFAULT '{}',
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS bypass_runs_check_idx ON bypass_runs (check_id);
+
+-- [2026-12-13 추가] 목소리 인증 시험(tools voiceauth)
+CREATE TABLE IF NOT EXISTS voiceauth_checks (
+  id         bigserial PRIMARY KEY,
+  label      text,
+  config     jsonb NOT NULL DEFAULT '{}',
+  summary    jsonb,
+  trials     jsonb NOT NULL DEFAULT '[]',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- [2026-12-13 추가] 목소리 인증 서비스(voice-id)가 쓰는 표. 서비스도 뜰 때 직접 만든다
+CREATE TABLE IF NOT EXISTS voice_prints (
+  resident   text PRIMARY KEY,
+  embedding  real[] NOT NULL,          -- 등록 발화 임베딩의 평균(길이 1로 맞춤). 목소리 원본은 저장하지 않는다
+  samples    int NOT NULL DEFAULT 0,
+  engine     text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS voice_auth_events (
+  id           bigserial PRIMARY KEY,
+  call_id      text,
+  resident     text NOT NULL,
+  score        real,
+  threshold    real,
+  accepted     boolean NOT NULL,
+  method       text,                   -- 대조: voice_phrase(무작위 문장)·voice_digits(숫자)·voice(자유 발화) / enroll(등록) / unenroll(등록 취소)
+  challenge_ok boolean,                -- 따라 말한 문장이 맞았는가
+  engine       text,
+  source       text,
+  detail       jsonb NOT NULL DEFAULT '{}',   -- 따라 말하게 한 문장, 받아 적은 말, 일치도, 몇 번째 시도인지
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS voice_auth_events_created ON voice_auth_events (created_at DESC);
+-- [ver.8] 이미 만든 DB에는 칸을 더한다
+ALTER TABLE voice_auth_events ADD COLUMN IF NOT EXISTS detail jsonb NOT NULL DEFAULT '{}';

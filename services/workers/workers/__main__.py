@@ -8,6 +8,8 @@ COMMANDS = {
     "judge": "workers.judge", "fixer": "workers.fixer", "evaluator": "workers.evaluator",
     "audio": "workers.audio", "pipeline": "workers.pipeline", "replay": "workers.replay",
     "admin": "workers.admin", "chat": "workers.chat", "selftest": "workers.selftest",
+    "bypass": "workers.bypass", "latency": "workers.latency", "voiceauth": "workers.voiceauth",
+    "rhcheck": "workers.redhat",
 }
 
 

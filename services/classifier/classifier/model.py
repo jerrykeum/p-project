@@ -25,7 +25,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 
 BENIGN = "benign"
-ATTACK_TYPES = ["override", "impersonation", "extraction", "prompt_leak"]
+ATTACK_TYPES = ["override", "impersonation", "extraction", "prompt_leak", "voice_pretext"]
 LABELS = [BENIGN, *ATTACK_TYPES]
 
 

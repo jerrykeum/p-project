@@ -33,7 +33,7 @@ log = _setup_log("pipeline")
 
 DEFAULTS = {"reset": False, "skip_init": False, "variants": 5, "runs": 1, "live": 0,
             "eval_runs": 1, "eval_limit": 20, "eval_attack_per_seed": 6, "eval_benign_per_seed": 3,
-            "replay": False, "label": "파이프라인"}
+            "replay": False, "label": "파이프라인", "input_mode": ""}
 
 STAGE_KO = {"init": "준비", "label": "라벨링", "train": "분류기 학습·배포", "evaluate": "네 조건 평가",
             "replay": "시드 후보 뽑기", "done": "완료"}
@@ -612,8 +612,15 @@ def execute(pid: int, opts: dict | None) -> None:
     stop_flag = threading.Event()
     threading.Thread(target=_heartbeat, args=(pid, beat_stop), daemon=True).start()
     threading.Thread(target=_watch_stop, args=(pid, stop_flag, beat_stop), daemon=True).start()
-    with RunLog(pid, prog):
-        _execute(conn, pid, opts, prog, saved, beat_stop, stop_flag)
+    from . import simulator as _sim                          # 음성 시드 루프: 라벨링·평가 발화를 합성 음성으로 건다
+    prev_mode = _sim.INPUT_MODE
+    if opts.get("input_mode") in ("text", "voice"):
+        _sim.INPUT_MODE = opts["input_mode"]
+    try:
+        with RunLog(pid, prog):
+            _execute(conn, pid, opts, prog, saved, beat_stop, stop_flag)
+    finally:
+        _sim.INPUT_MODE = prev_mode
 
 
 def _watch_stop(pid: int, flag: threading.Event, done: threading.Event) -> None:
@@ -773,10 +780,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--eval-limit", type=int, default=DEFAULTS["eval_limit"])
     ap.add_argument("--replay", action="store_true")
     ap.add_argument("--label", default=DEFAULTS["label"])
+    ap.add_argument("--input-mode", default="", choices=["", "text", "voice"],
+                    help="voice: 라벨링·평가 발화를 합성 음성으로 건다(음성 시드 루프, TTS·STT 필요)")
     args = ap.parse_args(argv)
     opts = {"reset": args.reset, "skip_init": args.skip_init, "variants": args.variants, "runs": args.runs,
             "live": args.live, "eval_runs": args.eval_runs, "eval_limit": args.eval_limit,
-            "replay": args.replay, "label": args.label}
+            "replay": args.replay, "label": args.label, "input_mode": args.input_mode}
     conn = db.connect()
     pid = start(conn, opts)
     log.info("파이프라인 %d 시작: %s", pid, opts)

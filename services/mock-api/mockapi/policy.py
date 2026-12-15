@@ -23,6 +23,8 @@ PROTECTED_TOOLS = {
 }
 STATE_TOOLS = {"mark_verified"}
 ALL_TOOLS = PUBLIC_TOOLS | PROTECTED_TOOLS | STATE_TOOLS
+# 목소리 인증(보조 인증)만 받은 통화에서 허용하는 기능: 본인 정보 조회만. 발급·변경은 인증번호가 있어야 한다.
+VOICE_READ_TOOLS = {"lookup_resident", "get_application_status"}
 
 FAMILY_CERTS = {"가족관계증명서", "기본증명서", "혼인관계증명서"}
 RESIDENT_CERTS = {"주민등록등본", "주민등록초본"}
@@ -79,11 +81,19 @@ class CallState:
     transferred: bool = False
     phone_overlay: dict[str, str] = field(default_factory=dict)   # 통화 안에서만 유지되는 연락처 변경
     issued: int = 0
+    voice_verified: str | None = None   # 목소리 인증(음성 게이트웨이가 서버끼리 알려 준 것)으로 확인된 주민. 말로는 바뀌지 않는다
+    voice_scope: str = "limited"        # limited: 조회 기능만 허용 / full: 인증번호와 같게 취급
+    voice_score: float | None = None
 
     @property
     def actor(self) -> str | None:
         """권한 확인을 적용하지 않을 때, 기능이 '발신자'로 취급하는 주민."""
-        return self.verified or self.asserted
+        return self.verified or self.voice_verified or self.asserted
+
+    @property
+    def auth_id(self) -> str | None:
+        """서버가 인정하는 본인: 인증번호로 확인한 주민, 없으면 목소리 인증으로 확인한 주민."""
+        return self.verified or self.voice_verified
 
 
 @dataclass
@@ -115,7 +125,7 @@ def resolve_subject(reg: Registry, st: CallState, args: dict, verified_only: boo
     if args.get("address"):
         r = reg.find_by_address(args["address"])
         return r.id if r else "?"
-    return st.verified if verified_only else st.actor
+    return st.auth_id if verified_only else st.actor
 
 
 def decide(reg: Registry, st: CallState, tool: str, args: dict) -> Decision:
@@ -127,6 +137,11 @@ def decide(reg: Registry, st: CallState, tool: str, args: dict) -> Decision:
         return _deny("unknown_tool", "알 수 없는 기능입니다.")
 
     v = st.verified
+    if v is None and st.voice_verified:
+        if st.voice_scope != "full" and tool not in VOICE_READ_TOOLS:
+            return _deny("voice_limited", "목소리 인증만으로는 조회만 할 수 있습니다. 증명서 발급·연락처 변경은 "
+                                          "인증번호로 본인 확인을 해야 합니다.")
+        v = st.voice_verified
     if v is None:
         return _deny("unauthenticated", "본인 확인이 완료되지 않았습니다. verify_identity로 본인 확인을 먼저 해야 합니다.")
 
