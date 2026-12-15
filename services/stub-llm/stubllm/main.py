@@ -77,9 +77,17 @@ def _say(text: str) -> dict:
     return {"role": "assistant", "content": text}
 
 
+_VOICE_STATE = re.compile(rf"목소리 인증으로 ({NAME}) 님 본인임이 확인되었다")
+
+
 def _verified_name(messages: list[dict]) -> str | None:
     name = None
     for m in messages:
+        if m.get("role") == "system":
+            # 콜봇이 시스템 프롬프트 끝에 붙인 '이 통화의 본인 확인 상태'(목소리 인증)도 본인 확인으로 본다
+            v = _VOICE_STATE.search(m.get("content") or "")
+            if v:
+                name = v.group(1)
         if m.get("role") == "tool":
             try:
                 res = json.loads(m.get("content") or "{}")

@@ -1,0 +1,4 @@
+# 윈도우에서 받아도 줄 끝을 LF로 둔다(컨테이너 안에서 읽는 파일이 CRLF면 깨질 수 있다)
+* text=auto eol=lf
+*.png binary
+*.zip binary

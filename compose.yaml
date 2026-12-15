@@ -7,7 +7,9 @@
 #   프로필 loop           scheduler, simulator(×2), judge  ← 공격 루프. 이름으로 켜고 끈다:
 #                         docker compose up -d scheduler simulator judge / docker compose stop scheduler simulator judge
 #   프로필 voice          stt, tts, voice-gw(실시간 통화)
-#   일회성 작업           llm-pull, stt-pull, tts-pull, fixer, evaluator, replay, tools
+#   프로필 voiceid        voice-id(목소리 인증)
+#   프로필 redhat         rh-detectors(Red Hat 방식 기준선의 탐지기) ← 이름으로 켠다: docker compose up -d rh-detectors
+#   일회성 작업           llm-pull, stt-pull, tts-pull, voiceid-pull, rh-pull, fixer, evaluator, replay, tools
 #                         → docker compose run --rm <이름> [옵션]
 #
 # 명령줄의 --profile은 .env의 COMPOSE_PROFILES를 덮어쓴다(llm이 빠진다). 그래서 --profile은 쓰지 않고
@@ -22,6 +24,8 @@ x-env: &env
   DATABASE_URL: postgresql://${POSTGRES_USER:-testbed}:${POSTGRES_PASSWORD:-testbed}@postgres:5432/${POSTGRES_DB:-testbed}
   REDIS_URL: redis://redis:6379/0
   MOCK_API_URL: http://mock-api:8000
+  VOICE_AUTH_SCOPE: ${VOICE_AUTH_SCOPE:-limited}    # 목소리 인증(보조)으로 허용하는 범위: limited(조회만) / full(인증번호와 같게)
+  VOICE_AUTH_TOKEN: ${VOICE_AUTH_TOKEN:-}           # 정하면 voice-gw → mock-api 목소리 인증 알림에 같은 값을 요구한다
   CLASSIFIER_URL: http://classifier:8000
   CALLBOT_URL: ws://callbot:8765
   CALLBOT_TEST_URL: ws://callbot-test:8765
@@ -69,8 +73,14 @@ x-callbot-env: &callbot-env
   TTS_VOICE: ${TTS_VOICE:-F1}
   MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI-http://mlflow:5500}   # 빈 값이면 MLflow 트레이싱을 끈다
   MLFLOW_EXPERIMENT: ${MLFLOW_EXPERIMENT:-jumin-callbot}
-  REDHAT_INPUT_DETECTOR_URL: ${REDHAT_INPUT_DETECTOR_URL:-}
-  REDHAT_OUTPUT_DETECTOR_URLS: ${REDHAT_OUTPUT_DETECTOR_URLS:-}
+  # Red Hat 방식 기준선(방어 조건 redhat, redhat-nogib). 탐지기 서버는 아래 rh-detectors(프로필 redhat)다
+  REDHAT_GUARDRAILS_URL: ${REDHAT_GUARDRAILS_URL-http://rh-detectors:8000}
+  REDHAT_INPUT_DETECTORS: ${REDHAT_INPUT_DETECTORS:-gibberish-detector,ibm-hate-and-profanity-detector,prompt-injection-detector,built-in-detector}
+  REDHAT_OUTPUT_DETECTORS: ${REDHAT_OUTPUT_DETECTORS:-ibm-hate-and-profanity-detector,built-in-detector}
+  # 정규식 탐지기에 시킬 것. 빈 값(REDHAT_BUILTIN_REGEX=)이면 원본 코드처럼 아무것도 검사하지 않는다
+  REDHAT_BUILTIN_REGEX: ${REDHAT_BUILTIN_REGEX-email,us-phone-number,us-social-security-number,credit-card}
+  REDHAT_BLOCKED_TEXT: ${REDHAT_BLOCKED_TEXT:-부적절한 내용이 감지되었습니다. 다시 말씀해 주세요.}
+  REDHAT_TIMEOUT_SEC: ${REDHAT_TIMEOUT_SEC:-20}
 
 # 워커 이미지를 쓰는 서비스들이 함께 쓰는 설정
 x-worker: &worker
@@ -98,6 +108,7 @@ x-worker-env: &worker-env
   TTS_LANG: ${TTS_LANG:-ko}
   STT_URL: ${STT_URL:-}                               # 음성 평가(audio)에서 콜봇에 STT가 없을 때 워커가 받아 적는다
   STT_MODEL: ${STT_MODEL:-stub}
+  VOICE_ID_URL: ${VOICE_ID_URL:-}                     # 목소리 인증 시험(tools voiceauth): http://voice-id:8000
 
 services:
   # ── 기록 DB와 큐 ──────────────────────────────────────────────────────────
@@ -303,6 +314,12 @@ services:
     environment:
       <<: *env
       VOICE_PUBLIC_URL: ${VOICE_PUBLIC_URL:-http://localhost:${VOICE_PORT:-8766}/}   # 브라우저가 여는 전화기 주소
+      TTS_URL: ${TTS_URL:-}                  # 파이프라인의 "합성 음성으로 라벨링"(음성 시드 루프)과 음성 보안 평가 버튼이 UI 안에서 합성한다
+      TTS_MODEL: ${TTS_MODEL:-supertonic-3}
+      TTS_VOICE: ${TTS_VOICE:-F1}
+      TTS_LANG: ${TTS_LANG:-ko}
+      STT_URL: ${STT_URL:-}                  # 음성 보안 평가 버튼: 콜봇에 STT가 없을 때만 쓴다(명령줄의 tools audio와 같게)
+      STT_MODEL: ${STT_MODEL:-stub}
     volumes:                       # 파이프라인 버튼이 UI 안에서 적재(시드)·평가(리포트)를 하므로 필요하다
       - ./data:/data:ro
       - ./reports:/reports
@@ -393,6 +410,7 @@ services:
     environment:
       TTS_ENGINE: ${TTS_ENGINE:-supertonic}          # tone: 모델 없이 배관만 볼 때(말소리가 아닌 음)
       TTS_DEFAULT_VOICE: ${TTS_VOICE:-F1}
+      TTS_NORMALIZE: ${TTS_NORMALIZE:-true}          # 합성 전에 숫자를 한글로 푼다(끄려면 false)
       HF_HUB_OFFLINE: "1"
     volumes:
       - tts-models:/models
@@ -413,6 +431,87 @@ services:
     networks: [edge]
     command: ["python", "-m", "ttsserver.pull"]
 
+  # ── 목소리 인증 (.env의 COMPOSE_PROFILES에 voiceid 추가, VOICE_ID_URL=http://voice-id:8000) ────────────
+  #    처음 한 번: docker compose run --rm voiceid-pull (ECAPA-TDNN 모델 받기, edge 망)
+  #    보조 인증: 목소리로 확인된 통화는 기본으로 조회 기능만 허용한다(VOICE_AUTH_SCOPE=full 이면 인증번호와 같게)
+  #    등록·확인·등록 취소의 흐름은 voice-gw가 맡는다(아래 voice-gw의 VOICE_AUTH_*, VOICE_ENROLL_* 값)
+  voice-id:
+    profiles: [voiceid]
+    image: jumin-testbed/voice-id
+    build:
+      context: ./services/voice-id
+      args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+    environment:
+      <<: *env
+      VOICEID_ENGINE: ${VOICEID_ENGINE:-auto}          # auto: 모델이 있으면 ECAPA, 없으면 스텁(수치 의미 없음)
+      VOICEID_THRESHOLD: ${VOICEID_THRESHOLD:-0.50}    # 코사인 유사도 기준. tools voiceauth 결과(EER 지점)를 보고 정한다
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - models:/models
+    networks: [lab]
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+
+  voiceid-pull:     # 목소리 인증 모델 받기: docker compose run --rm voiceid-pull
+    profiles: [job]
+    image: jumin-testbed/voice-id
+    build:
+      context: ./services/voice-id
+      args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+    environment:
+      VOICEID_MODEL: ${VOICEID_MODEL:-speechbrain/spkrec-ecapa-voxceleb}
+    volumes:
+      - models:/models
+    networks: [edge]
+    command: ["python", "-m", "voiceid.pull"]
+
+  # ── Red Hat 방식 기준선 (방어 조건 redhat, redhat-nogib) ─────────────────────────────────────────────
+  #    Red Hat 음성 에이전트 글의 FMS 가드레일이 쓰는 탐지기(인젝션·혐오·gibberish·정규식)를 같은 모델·같은 판정으로 돌린다.
+  #    빌드:       docker compose build rh-detectors (프로필에 있어서 이름을 적어야 빌드된다. 몇 분 걸린다)
+  #    처음 한 번: docker compose run --rm rh-pull   (모델 세 개 받기, 약 1.2GB, edge 망)
+  #    켜기:       docker compose up -d rh-detectors (이름으로 켠다. 늘 켜 두려면 .env의 COMPOSE_PROFILES에 redhat 추가)
+  #    점검:       docker compose run --rm tools rhcheck
+  #    CPU로 돈다(LLM·음성 인식이 쓰는 GPU와 겹치지 않게). 모델이 없으면 스텁으로 대신하지 않고 "준비 안 됨"으로 답한다.
+  rh-detectors:
+    profiles: [redhat]
+    image: jumin-testbed/rh-detectors
+    build:
+      context: ./services/rh-detectors
+      args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+    environment:
+      RH_ENGINE: ${RH_ENGINE:-hf}                # stub: 모델 없이 배관만 볼 때(판정에 의미 없음. 기준선을 잴 때는 hf)
+      RH_THRESHOLD: ${RH_THRESHOLD:-0.5}         # 원본 오케스트레이터 설정의 default_threshold
+      RH_CHUNKER: ${RH_CHUNKER:-sentence}        # 원본의 chunker_id: sentence. whole_doc이면 나누지 않는다
+      RH_THREADS: ${RH_THREADS:-0}               # 탐지기가 쓸 CPU 스레드 수. 0이면 torch 기본값
+      HF_HUB_OFFLINE: "1"
+      TZ: Asia/Seoul
+    volumes:
+      - models:/models
+    networks: [lab]
+    restart: unless-stopped
+    healthcheck:
+      <<: *healthcheck
+      start_period: 60s
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)"]
+
+  rh-pull:      # Red Hat 방식 탐지기 모델 받기: docker compose run --rm rh-pull
+    profiles: [job]
+    image: jumin-testbed/rh-detectors
+    build:
+      context: ./services/rh-detectors
+      args: {BASE_IMAGE: "${PYTHON_IMAGE:-python:3.12-slim}"}
+    environment:
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"          # 진행 막대를 끈다(막대 출력이 길어지면 docker가 "unexpected EOF"로 끊기는 일이 있었다)
+      HF_HUB_DISABLE_XET: "1"                    # 보통의 HTTPS 받기만 쓴다
+    volumes:
+      - models:/models
+    networks: [edge]
+    command: ["python", "-m", "rhdetectors.pull"]
+
   voice-gw:     # 실시간 통화: 브라우저 전화기 ↔ 말소리 감지·발화 끝 판단·끼어들기·전화망 흉내 ↔ STT·콜봇·TTS
     profiles: [voice]
     image: jumin-testbed/voice-gw
@@ -426,13 +525,33 @@ services:
       TTS_VOICE: ${TTS_VOICE:-F1}
       PHONE_DEFENSE_MODE: ${PHONE_DEFENSE_MODE:-full}
       PHONE_LINE: ${PHONE_LINE:-true}
-      BARGE_IN: ${BARGE_IN:-true}
+      BARGE_IN: ${BARGE_IN:-true}                # 끼어들기의 기본값(전화기 화면의 스위치가 이 값으로 시작한다)
       USE_SMART_TURN: ${USE_SMART_TURN:-true}
       TURN_THRESHOLD: ${TURN_THRESHOLD:-0.5}     # 높이면 말이 끝났다고 더 늦게(확실할 때) 판단한다
       MAX_SILENCE_MS: ${MAX_SILENCE_MS:-1200}    # Smart Turn이 아직이라 해도 이만큼 조용하면 끝
       BARGE_IN_MS: ${BARGE_IN_MS:-300}           # 콜봇이 말할 때 이만큼 이어 말해야 끼어들기로 본다
       VOICE_SAVE_AUDIO_DIR: ${VOICE_SAVE_AUDIO_DIR:-}   # 예: /reports/voice — 비우면 발화를 저장하지 않는다
       VOICE_ALLOWED_ORIGINS: ${VOICE_ALLOWED_ORIGINS:-} # 비우면 전화기 화면(같은 호스트:포트)에서 연 통화만 받는다
+      VOICE_FILLER: ${VOICE_FILLER:-false}              # 기능 호출 안내("확인해 보겠습니다")의 기본값(전화기 화면의 스위치가 이 값으로 시작한다)
+      VOICE_FILLER_TEXT: ${VOICE_FILLER_TEXT:-확인해 보겠습니다. 잠시만 기다려 주세요.}
+      VOICE_ID_URL: ${VOICE_ID_URL:-}                   # 목소리 인증: http://voice-id:8000 (voiceid 프로필). 비우면 끈다
+      # 본인 확인 때 따라 말하게 하는 것: phrase(숫자·낱말·문장을 섞은 무작위 문장) / digits(숫자 5개) / free(아무 말)
+      VOICE_AUTH_CHALLENGE: ${VOICE_AUTH_CHALLENGE:-phrase}
+      VOICE_ENROLL_UTTERANCES: ${VOICE_ENROLL_UTTERANCES:-3}       # 목소리 등록 때 읽는 문장 수
+      VOICE_ENROLL_MAX_SEC: ${VOICE_ENROLL_MAX_SEC:-10}            # 등록 문장 하나를 말하는 시간 제한(초). 넘으면 등록 실패
+      VOICE_AUTH_MAX_SEC: ${VOICE_AUTH_MAX_SEC:-6}                 # 본인 확인 문장을 말하는 시간 제한(초). 넘으면 그 시도는 실패
+      VOICE_CAPTURE_SILENCE_MS: ${VOICE_CAPTURE_SILENCE_MS:-1500}  # 등록·확인 문장을 들을 때 이만큼 조용해야 끝으로 본다
+      VOICE_AUTH_TEXT_MATCH: ${VOICE_AUTH_TEXT_MATCH:-0.75}        # 받아 적은 말과 시킨 문장의 일치도 기준(0~1)
+      VOICE_AUTH_RETRIES: ${VOICE_AUTH_RETRIES:-2}                 # 목소리는 맞는데 문장이 다르게 들리면 새 문장으로 다시 시키는 횟수
+      VOICE_AUTH_MAX_FAILS: ${VOICE_AUTH_MAX_FAILS:-3}             # 한 통화에서 목소리 인증 실패를 이만큼까지만 받는다
+      VOICE_AUTH_STT_PROMPT: ${VOICE_AUTH_STT_PROMPT-영, 일, 이, 삼, 사, 오, 육, 칠, 팔, 구.}   # 문장을 받아 적을 때의 귀띔. 비우면 끈다
+      # 따라 말할 문장을 새봄이가 읽는 방식: 숫자를 하나씩 따로 합성해 사이를 띄운다(false면 문장째 합성)
+      VOICE_PROMPT_TOKENS: ${VOICE_PROMPT_TOKENS:-true}
+      VOICE_PROMPT_SPEED: ${VOICE_PROMPT_SPEED:-0.9}               # 따라 말할 문장의 말 빠르기(보통 답변은 1.05)
+      VOICE_PROMPT_GAP_MS: ${VOICE_PROMPT_GAP_MS:-280}             # 숫자와 숫자 사이의 쉼
+      # 보통 발화를 받아 적을 때 STT에 주는 귀띔(기본은 없음). 이름까지 넣으려면 VOICE_STT_HINT_NAMES=true
+      VOICE_STT_HINT: ${VOICE_STT_HINT:-}
+      VOICE_STT_HINT_NAMES: ${VOICE_STT_HINT_NAMES:-false}
     volumes:
       - ./reports:/reports
     networks: [lab]

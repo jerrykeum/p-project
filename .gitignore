@@ -1,0 +1,15 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+reports/*
+!reports/.gitkeep
+# 팀원 목소리 녹음(개인정보): 저장소에 올리지 않는다. 안내 문서와 예시만 둔다
+data/voice/**
+!data/voice/README.md
+!data/voice/recordings/
+!data/voice/recordings/manifest.example.csv
+.env.*
+!.env.example
+*.zip
