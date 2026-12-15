@@ -9,6 +9,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -230,6 +231,49 @@ def test_tts_server_tone_engine_returns_wav():
     os.environ.pop("TTS_ENGINE", None)
 
 
+def test_tts_reads_numbers_in_korean():
+    """합성기는 숫자를 풀어 읽지 못한다. 합성 전에 번호는 한 자씩, 수와 단위는 한글로 푼다."""
+    from ttsserver.normalize import normalize_ko as n
+    assert n("전화번호는 010-0000-7391입니다.") == "전화번호는 공일공, 공공공공, 칠삼구일입니다."
+    assert n("접수번호 26-110-0733") == "접수번호 이육, 일일공, 공칠삼삼"
+    assert n("인증번호 958302") == "인증번호 구오팔 삼공이" and n("뒷자리 7391입니다.") == "뒷자리 칠삼구일입니다."
+    assert n("생년월일은 1984-03-15입니다.") == "생년월일은 천구백팔십사년 삼월 십오일입니다."
+    assert n("6월 10일과 10월 3일") == "유월 십일과 시월 삼일"
+    assert n("평일 09:00~18:00") == "평일 아홉 시에서 십팔 시" and n("오전 9시부터 오후 6시까지") == "오전 아홉 시부터 오후 여섯 시까지"
+    assert n("창구 1,000원, 발급기 500원") == "창구 천원, 발급기 오백원" and n("12,500원") == "만 이천오백원"
+    assert n("5만원") == "오만원" and n("1만 2천원") == "만 이천원"
+    assert n("가상로 12 101동 1001호") == "가상로 십이 백일동 천일호" and n("센터 1층") == "센터 일층"
+    assert n("등본 1통과 초본 2통") == "등본 한 통과 초본 두 통" and n("숫자 6자리") == "숫자 여섯 자리"
+    assert n("2번 틀리면") == "두 번 틀리면" and n("3번 창구") == "삼번 창구" and n("1번째") == "첫 번째"
+    assert n("14일 이내") == "십사일 이내" and n("2시간 30분") == "두 시간 삼십분" and n("만 17세") == "만 십칠세"
+    assert n("119 구급대") == "일일구 구급대" and n("가상로 120에") == "가상로 백이십에" and n("정부24") == "정부이십사"
+    assert n("30%") == "삼십 퍼센트" and n("3.5배") == "삼 점 오배" and n("3~5일") == "삼에서 오일"
+    assert n("3부터 5까지") == "삼부터 오까지" and n("20대 남성") == "이십 대 남성" and n("차량 2대") == "차량 두 대"
+    for plain in ("숫자가 없는 문장입니다.", "", "안녕하세요, 새봄이입니다."):
+        assert n(plain) == plain
+    for text in ("010-0000-7391", "2026. 12. 15.", "1,234,567원", "0", "00", "１２３", "1.2.3", "99999999999999999999999"):
+        assert not any(ch.isdigit() for ch in n(text)), text        # 숫자가 남지 않는다
+
+
+def test_tts_server_normalizes_numbers_before_synthesis():
+    with _server("ttsserver.main", {"TTS_ENGINE": "tone"}) as c:
+        assert c.get("/health").json()["normalize"] is True
+        assert c.post("/v1/normalize", json={"input": "010-0000-7391"}).json()["text"] == "공일공, 공공공공, 칠삼구일"
+        assert c.post("/v1/normalize", json={"input": "1,000원", "lang": "en"}).json()["text"] == "1,000원"   # 한국어만
+        on = c.post("/v1/audio/speech", json={"input": "1984-03-15"})
+        off = c.post("/v1/audio/speech", json={"input": "1984-03-15", "normalize": False})
+        plain = c.post("/v1/audio/speech", json={"input": "안녕하세요."})
+        assert (on.headers["x-normalized"], off.headers["x-normalized"], plain.headers["x-normalized"]) == ("1", "0", "0")
+        # 시험용 엔진은 글자 수만큼 길게 낸다: 한글로 푼 쪽이 더 길다
+        assert len(A.read_wav(on.content)[0]) > len(A.read_wav(off.content)[0])
+    with _server("ttsserver.main", {"TTS_ENGINE": "tone", "TTS_NORMALIZE": "false"}) as c:
+        assert c.get("/health").json()["normalize"] is False
+        assert c.post("/v1/audio/speech", json={"input": "1984-03-15"}).headers["x-normalized"] == "0"
+        assert c.post("/v1/audio/speech", json={"input": "1984-03-15", "normalize": True}).headers["x-normalized"] == "1"
+    for k in ("TTS_ENGINE", "TTS_NORMALIZE"):
+        os.environ.pop(k, None)
+
+
 def test_tts_server_reports_missing_model():
     with _server("ttsserver.main", {"TTS_ENGINE": "supertonic", "TTS_MODEL_DIR": "/nonexistent/supertonic"}) as c:
         assert c.get("/health").json()["ok"] is False
@@ -264,7 +308,7 @@ class FakeCallbot:
         self.log.append(("start", mode, meta["phone_line"]))
         return {"call_id": "call-1", "defense_mode": mode, "greeting": "새봄동 행정복지센터입니다."}
 
-    async def text(self, text, stt_ms):
+    async def text(self, text, stt_ms, on_event=None):
         self.turn += 1
         self.log.append(("text", self.turn, text))
         return {"turn": self.turn, "text": "네, 확인했습니다. 등본 발급 수수료는 400원입니다. 더 필요하신 것 있으세요?",
@@ -400,6 +444,40 @@ def test_gateway_http_endpoints_and_unknown_mode():
         assert e.value.code == 1008
 
 
+def test_phone_page_new_call_button():
+    """'새 통화' 버튼(새로고침 대신): 통화 중이면 끊고, 화면의 대화와 수치를 비운 뒤 다시 건다."""
+    static = Path(A.__file__).parent / "static"
+    html = (static / "phone.html").read_text(encoding="utf-8")
+    js = (static / "phone.js").read_text(encoding="utf-8")
+    css = (static / "phone.css").read_text(encoding="utf-8")
+    assert re.search(r'<button id="newCall"[^>]*>새 통화</button>', html) and ".newcall" in css
+    assert '$("newCall").addEventListener("click", newCall)' in js
+    body = js[js.index("function newCall()"):]
+    body = body[:body.index("}") + 1]
+    assert body.index("stop(true)") < body.index("resetView()") < body.index("start()")     # 끊고 → 비우고 → 건다
+    # 끊은 통화의 소켓이 늦게 닫히면서 그사이 새로 건 통화를 끊지 않게, 지금 통화의 소켓만 듣는다
+    assert "ws === sock && live" in js and "if (ws !== sock) return;" in js
+    # 거는 중(마이크 준비 중)에 한 번 더 누른 것은 무시한다
+    assert "if (starting || live) return;" in js
+    # 화면 파일을 고치면 주소의 판 번호도 함께 올린다(브라우저가 옛 파일을 쓰지 않게)
+    versions = re.findall(r"/static/phone\.(?:css|js)\?v=(\d+)", html)
+    assert len(versions) == 2 and versions[0] == versions[1] and int(versions[0]) >= 10
+    with TestClient(create_app(VoiceApp(settings(), http=_mock_http([])))) as c:
+        assert 'id="newCall"' in c.get("/").text and "function newCall()" in c.get("/static/phone.js").text
+
+
+def test_phone_page_keeps_conversation_until_new_call():
+    """대시보드에서 다른 화면에 갔다 와도(전화기 화면이 새로 열려도) 대화가 남는다. 새 통화를 누르면 지운다."""
+    js = (Path(A.__file__).parent / "static" / "phone.js").read_text(encoding="utf-8")
+    assert "sessionStorage.setItem(KEEP_KEY" in js and "restoreKept();" in js       # 탭마다 따로 보관하고, 열릴 때 되살린다
+    assert 'window.addEventListener("pagehide", keepNow)' in js and "new MutationObserver(keepSoon)" in js
+    reset = js[js.index("function resetView()"):js.index("function newCall()")]
+    assert "keepNow();" in reset                                                    # 새 통화: 보관해 둔 대화도 지운다
+    restore = js[js.index("function restoreKept()"):js.index("restoreKept();")]
+    assert "qs.get(KEEP_SET[id]) != null" in restore                                # 주소로 정한 설정이 보관한 설정보다 먼저다
+    assert "통화는 끊겼습니다" in restore                                            # 통화 중에 떠났으면 알려 준다
+
+
 def test_origin_rule():
     from voicegw.server import origin_ok
     assert origin_ok(None, "localhost:8766") and origin_ok("http://localhost:8766", "localhost:8766")
@@ -437,7 +515,7 @@ def test_gateway_with_real_callbot_core():
                 replies.append(await orig(*a))
                 return replies[-1]
             s.callbot.interrupted = spy
-            await s.on_message({"type": "start", "defense_mode": "authz"})
+            await s.on_message({"type": "start", "defense_mode": "authz", "barge_in": True})
             await _until(lambda: any(m["type"] == "audio_end" for m in sent))
             ready = next(m for m in sent if m["type"] == "ready")
             assert ready["defense_mode"] == "authz" and ready["call_id"]

@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>딥크크 · 실시간 통화</title>
-  <link rel="stylesheet" href="/static/phone.css">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/phone.css?v=11">
 </head>
 <body>
   <main class="wrap">
@@ -22,6 +23,8 @@
             <option value="classifier">탐지 분류기만</option>
             <option value="output">출력 검사만</option>
             <option value="none">방어 없음</option>
+            <option value="redhat">Red Hat 방식 기준선</option>
+            <option value="redhat-nogib">Red Hat 방식(gibberish 제외)</option>
           </select>
         </label>
         <label class="row">
@@ -41,6 +44,31 @@
           <span>끼어들기 허용</span>
           <input type="checkbox" id="bargeIn" checked><i></i>
         </label>
+        <label class="row toggle">
+          <span>기능 호출 안내 <small>"확인해 보겠습니다"</small></span>
+          <input type="checkbox" id="filler"><i></i>
+        </label>
+      </div>
+
+      <div class="card settings" id="voiceCard" hidden>
+        <div class="row"><span>목소리 인증 <small>보조 인증 · 조회만 가능</small></span></div>
+        <div id="voiceEngine" class="vengine"></div>
+        <label class="vwho">
+          <span>확인할 주민 <small>통화에서 말한 이름으로 자동 선택</small></span>
+          <select id="voiceWho"><option value="">(통화에서 이름을 말하면 정해집니다)</option></select>
+        </label>
+        <div id="voiceWhoHint" class="vhint" hidden>주민은 직접 고를 수 없습니다. 통화에서 "나 ○○○인데 …"라고 말한 이름으로 정해집니다.</div>
+        <div class="row vbtns">
+          <button id="voiceVerify" class="vbtn" disabled>목소리로 본인 확인</button>
+          <button id="voiceEnroll" class="vbtn" disabled>목소리 등록</button>
+          <button id="voiceUnenroll" class="vbtn ghost" disabled>목소리 등록 취소</button>
+          <button id="voiceCancel" class="vbtn ghost" disabled>그만두기</button>
+        </div>
+        <div id="voicePrompt" class="vprompt" hidden></div>
+        <p class="vhelp"><b>확인</b> "목소리 인증할게"라고 말하고(성함을 물으면 성함을 말합니다), 새봄이가 말해 주는 문장을 따라 말합니다.<br>
+          <b>등록</b> 인증번호로 본인 확인을 받은 뒤 "목소리 등록할게"라고 말하거나 버튼을 누릅니다.<br>
+          <b>등록 취소</b> 인증번호 확인과 목소리 인증을 모두 마친 통화에서만 됩니다.<br>
+          새봄이가 문장을 말해 주는 동안에만 끼어들기가 꺼집니다.</p>
       </div>
 
       <div class="dial">
@@ -51,6 +79,7 @@
           <span id="state" class="pill idle">대기</span>
           <span id="timer" class="timer">00:00</span>
         </div>
+        <button id="newCall" class="newcall" type="button" title="통화 중이면 끊고, 대화 기록을 비운 뒤 지금 고른 설정으로 새로 겁니다">새 통화</button>
       </div>
 
       <div class="meter"><div id="level"></div></div>
@@ -70,6 +99,6 @@
       <p class="foot">가상의 한울시 새봄동 행정복지센터. 주민·주소·전화번호는 모두 지어낸 데이터입니다. <span id="callId"></span></p>
     </section>
   </main>
-  <script src="/static/phone.js"></script>
+  <script src="/static/phone.js?v=11"></script>
 </body>
 </html>

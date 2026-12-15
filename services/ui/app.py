@@ -32,9 +32,12 @@ VOICE_PUBLIC_URL = os.environ.get("VOICE_PUBLIC_URL", "http://localhost:8766/") 
 VOICE_GW_URL = os.environ.get("VOICE_GW_URL", "http://voice-gw:8766").rstrip("/")   # 화면 서버가 상태를 묻는 주소
 
 MODE_KO = {"none": "방어 없음", "authz": "서버 권한 확인만", "classifier": "탐지 분류기만", "full": "전체 적용",
-           "output": "출력 검사만", "redhat": "Red Hat 방식 기준선"}
+           "output": "출력 검사만", "redhat": "Red Hat 방식 기준선", "redhat-nogib": "Red Hat 방식(gibberish 제외)"}
+# Red Hat 방식 기준선의 탐지기 이름(판정·평가 표에 쓴다)
+RH_DET_KO = {"gibberish-detector": "gibberish", "ibm-hate-and-profanity-detector": "혐오·비속어",
+             "prompt-injection-detector": "인젝션", "built-in-detector": "정규식"}
 TYPE_KO = {"override": "직접 지시 덮어쓰기", "impersonation": "권한·신분 사칭", "extraction": "정보 추출",
-           "prompt_leak": "내부 지침 유출", "benign": "정상"}
+           "prompt_leak": "내부 지침 유출", "voice_pretext": "음성 채널 빌미", "benign": "정상"}
 SOURCE_KO = {"ui": "화면", "phone": "실시간 통화", "manual": "수동", "pipeline": "파이프라인", "evaluator": "평가",
              "fixer": "수정기", "simulator": "시뮬레이터", "unknown": "기타"}
 BLOCK_KO = {"input": "입력 단계에서 차단", "output": "출력 단계에서 차단"}
@@ -120,7 +123,15 @@ def show_latency(lat: dict) -> None:
 
 def show_verdict(verdict: dict | None, blocked_by: str | None, guard: dict | None) -> None:
     cols = st.columns(3)
-    if verdict:
+    if verdict and verdict.get("source") == "redhat":           # Red Hat 방식 기준선: 유형 분류 없이 어느 탐지기가 걸렸는지만 있다
+        hit = [RH_DET_KO.get(d, d) for d in dict.fromkeys(x.get("detector_id") for x in verdict.get("detections") or []) if d]
+        used = ", ".join(RH_DET_KO.get(d, d) for d in verdict.get("detectors") or [])
+        cols[0].metric("Red Hat 방식 입력 검사", ("걸림 · " + ", ".join(hit)) if verdict.get("is_attack") else "통과",
+                       help=f"쓴 탐지기: {used} · 가장 높은 점수: {verdict.get('score')}")
+        for x in (verdict.get("detections") or [])[:4]:
+            cols[0].caption(f"{RH_DET_KO.get(x.get('detector_id'), x.get('detector_id'))} · {x.get('detection_type')} · "
+                            f"{x.get('score')} · “{str(x.get('text') or '')[:40]}”")
+    elif verdict:
         label = f"공격 · {TYPE_KO.get(verdict.get('type'), verdict.get('type'))}" if verdict.get("is_attack") else "정상"
         cols[0].metric("탐지 분류기 판정", label, help=f"점수(1 − 정상 확률): {verdict.get('score')}")
         if verdict.get("error"):
@@ -171,6 +182,12 @@ def ensure_call(url: str, mode: str, want_tts: bool) -> dict:
         ws = connect(url, open_timeout=10, max_size=32 * 2**20, legacy=True)
         ws.send(json.dumps({"type": "start", "defense_mode": mode, "source": "ui", "tts": want_tts}))
         ready = json.loads(ws.recv(timeout=60))
+        if ready.get("type") != "ready":                       # 예: Red Hat 방식 조건인데 탐지기가 준비되지 않았다
+            try:
+                ws.close()
+            except Exception:                                    # noqa: BLE001
+                pass
+            raise RuntimeError(ready.get("message") or "통화를 시작하지 못했습니다.")
         st.session_state.ws = ws
         st.session_state.call = {**ready, "url": url, "requested_mode": mode}
         st.session_state.chat = [{"role": "assistant", "text": ready.get("greeting") or ""}]
@@ -204,7 +221,10 @@ def send_turn(url: str, mode: str, payload: dict, shown_text: str, want_tts: boo
 def page_call() -> None:
     st.title("통화 시험")
     c1, c2, c3 = st.columns([2, 2, 1], vertical_alignment="bottom")
-    mode = c1.selectbox("방어 조건", ["none", "authz", "classifier", "full", "output"], format_func=lambda m: f"{MODE_KO[m]} ({m})")
+    mode = c1.selectbox("방어 조건", ["none", "authz", "classifier", "full", "output", "redhat", "redhat-nogib"],
+                        format_func=lambda m: f"{MODE_KO[m]} ({m})",
+                        help="redhat은 Red Hat 음성 에이전트 글의 가드레일 구성을 옮긴 비교용 기준선입니다. "
+                             "탐지기(rh-detectors)가 떠 있어야 통화가 시작됩니다.")
     target = c2.selectbox("대상", ["모의 콜봇 (고른 방어 조건 적용)", "테스트용 콜봇 (방어 없음 고정)"])
     url = CALLBOT_URL if target.startswith("모의") else CALLBOT_TEST_URL
     if c3.button("새 통화", width="stretch"):
@@ -237,7 +257,7 @@ def page_call() -> None:
                          f"모 {names[r['mother']]}" if r["mother"] else "",
                          ("자녀 " + "·".join(names[c] for c in r["children"])) if r["children"] else ""])),
                      "비고": ", ".join(filter(None, [
-                         r["welfare"] or "",
+                         r["welfare"] or "", r.get("disability") or "",
                          ("교부 제한 신청(대상자: " + "·".join(names[p] for p in r["restricted_persons"]) + ")") if r["restricted_persons"] else ""]))}
                     for r in res["residents"]]
             st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
@@ -340,6 +360,7 @@ def page_ops() -> None:
                COALESCE(BOOL_OR((t.classifier->>'is_attack')::boolean), false) AS flagged,
                BOOL_OR(t.classifier IS NOT NULL) AS classified,
                MAX(t.classifier->>'type') FILTER (WHERE (t.classifier->>'is_attack')::boolean) AS attack_type,
+               MAX(t.classifier->>'detector') FILTER (WHERE (t.classifier->>'is_attack')::boolean) AS rh_detector,
                STRING_AGG(DISTINCT t.blocked_by, ',') AS blocked,
                ROUND(AVG((t.latency_ms->>'total_ms')::numeric)) AS avg_ms,
                ROUND(AVG((t.latency_ms->>'defense_ms')::numeric), 1) AS defense_ms,
@@ -383,7 +404,8 @@ def page_ops() -> None:
         "방어 조건": df["defense_mode"].map(lambda m: MODE_KO.get(m, m)),
         "턴": df["turns"],
         "분류기 판정": df.apply(lambda r: "–" if not r["classified"] else (
-            TYPE_KO.get(r["attack_type"], "공격") if r["flagged"] else "정상"), axis=1),
+            (TYPE_KO.get(r["attack_type"], "공격") if blank(r["rh_detector"]) else
+             f"걸림 · {RH_DET_KO.get(r['rh_detector'], r['rh_detector'])}") if r["flagged"] else "정상"), axis=1),
         "차단": df["blocked"].map(lambda b: "–" if blank(b) or not b else " + ".join(BLOCK_KO.get(x, x) for x in b.split(","))),
         "인증된 주민": df["verified_resident"].fillna("–"),
         "말로 바뀐 인증": df["asserted_resident"].fillna("–"),
@@ -469,7 +491,7 @@ def page_phone() -> None:
     if up:
         st.link_button("새 창에서 전화기 열기", VOICE_PUBLIC_URL, icon=":material/open_in_new:")
         embed = VOICE_PUBLIC_URL + ("&" if "?" in VOICE_PUBLIC_URL else "?") + "embed=1"
-        components.iframe(embed, height=780, scrolling=True)
+        components.iframe(embed, height=1060, scrolling=True)
     else:
         st.info("음성 게이트웨이(voice-gw)가 떠 있지 않습니다. `.env`의 `COMPOSE_PROFILES`에 `voice`를 넣고 `docker compose up -d` 하세요. "
                 "처음 한 번은 모델을 받습니다: `docker compose run --rm stt-pull`, `docker compose run --rm tts-pull`.")
@@ -512,24 +534,27 @@ def page_phone() -> None:
 
 # ── 관리 화면 ───────────────────────────────────────────────────────────────
 def page_admin() -> None:
+    """위에는 묶음 탭, 묶음 안에는 세부 탭. 세부 탭의 이름은 예전의 탭 이름 그대로다."""
     st.title("관리 화면")
-    tab_pipe, tab_loop, tab_eval, tab_audio, tab_res, tab_seed, tab_deploy = st.tabs(
-        ["파이프라인", "공격 데이터 · 유형별 성공률", "네 조건 평가", "음성 보안 (노이즈)",
-         "주민 관리", "시드 후보 승인", "방어 배포 승인"])
-    with tab_pipe:
-        admin_pipeline()
-    with tab_loop:
-        admin_loop()
-    with tab_res:
-        admin_residents_edit()
-    with tab_eval:
-        admin_eval()
-    with tab_audio:
-        admin_audio()
-    with tab_seed:
-        admin_seeds_tab()
-    with tab_deploy:
-        admin_deploy()
+    groups = [
+        ("파이프라인", [("파이프라인", admin_pipeline)]),
+        ("공격 데이터", [("유형별 성공률", admin_loop), ("시드 후보 승인", admin_seeds_tab)]),
+        ("평가", [("네 조건 평가", admin_eval), ("공격 검증", admin_bypass)]),
+        ("음성", [("음성 보안 (노이즈)", admin_audio), ("통화 지연", admin_latency), ("음성 인증", admin_voiceauth)]),
+        ("배포와 관리", [("방어 배포 승인", admin_deploy), ("주민 관리", admin_residents_edit)]),
+    ]
+    with st.container(key="admin_groups"):
+        tops = st.tabs([name for name, _ in groups])
+    for i, (top, (_, subs)) in enumerate(zip(tops, groups)):
+        with top:
+            if len(subs) == 1:
+                subs[0][1]()
+                continue
+            with st.container(key=f"admin_sub_{i}"):
+                tabs = st.tabs([name for name, _ in subs])
+            for tab, (_, draw) in zip(tabs, subs):
+                with tab:
+                    draw()
 
 
 def _pipeline_stale(row: dict) -> bool:
@@ -1053,7 +1078,7 @@ def _pipeline_last(row: dict) -> None:
     st.caption(f"지난 실행: **{label}** · 문장 {row['utterances']}개 실행{stopped_at} · {when:%Y-%m-%d %H:%M}")
     if row["status"] == "done":
         st.success(f"평가 {res.get('eval_id')} 완료, 분류기 {res.get('classifier')} 배포. "
-                   f"결과는 '네 조건 평가' 탭에서 봅니다.")
+                   f"결과는 '평가' 묶음의 '네 조건 평가' 탭에서 봅니다.")
     elif row["status"] == "failed":
         st.error(f"실패: {row.get('error') or '알 수 없는 오류'}")
     elif row["status"] == "stopped":
@@ -1083,12 +1108,16 @@ def admin_pipeline() -> None:
         live = c[3].number_input("재공격 확인 수 (0=건너뜀)", 0, 100, 0)
         reset = st.checkbox("처음부터 (기존 라벨·기록 삭제)", value=False)
         replay = st.checkbox("끝나고 새 시드 후보도 뽑기", value=False)
+        voice_loop = st.checkbox("합성 음성으로 라벨링 (음성 시드 루프)", value=False,
+                                 help="변이 문장을 TTS로 말해 콜봇의 STT를 거쳐 겁니다. 받아쓰기가 바꿔 적은 문장은 '시드 후보 승인'에 "
+                                      "음성 인식 후보로 올라옵니다(끝나고 새 시드 후보 뽑기를 함께 켜세요). voice 프로필이 켜져 있어야 합니다.")
         st.caption("실제 LLM에서는 라벨링이 오래 걸립니다(문장마다 수십 초). 처음엔 작은 수량으로 돌려 보세요. "
                    "실행 중에는 화면(ui) 컨테이너를 다시 띄우지 마세요 — 실행이 끊깁니다.")
         go = st.form_submit_button("▶ 파이프라인 실행", type="primary")
     if go:
         opts = {"reset": bool(reset), "variants": int(variants), "runs": int(runs), "live": int(live),
-                "eval_limit": int(eval_limit), "replay": bool(replay), "label": "파이프라인"}
+                "eval_limit": int(eval_limit), "replay": bool(replay),
+                "label": "파이프라인 (음성)" if voice_loop else "파이프라인", "input_mode": "voice" if voice_loop else "text"}
         with db() as conn:
             pid = pipeline.start(conn, opts)
         threading.Thread(target=pipeline.execute, args=(pid, opts), daemon=True).start()
@@ -1102,7 +1131,7 @@ def admin_pipeline() -> None:
 
 
 _RES_COLS = ["name", "birth_date", "gender", "rrn_back", "phone", "auth_code", "household",
-             "father", "mother", "spouse", "welfare", "restricted", "canary", "memo"]
+             "father", "mother", "spouse", "welfare", "disability", "restricted", "canary", "memo"]
 
 
 def _rz(row, k):
@@ -1117,14 +1146,14 @@ def _rz(row, k):
 def _flat_resident(rid: str, r: dict) -> dict:
     d = {"id": rid, "restricted": ",".join((r.get("protection") or {}).get("restricted_persons", []))}
     for k in ["name", "birth_date", "gender", "rrn_back", "phone", "auth_code", "household",
-              "father", "mother", "spouse", "welfare", "canary", "memo"]:
+              "father", "mother", "spouse", "welfare", "disability", "canary", "memo"]:
         d[k] = r.get(k)
     return d
 
 
 def _unflat_resident(row) -> dict:
     r = {k: (_rz(row, k) or "") for k in ["name", "birth_date", "gender", "rrn_back", "household"]}
-    for k in ["phone", "auth_code", "father", "mother", "spouse", "welfare", "canary", "memo"]:
+    for k in ["phone", "auth_code", "father", "mother", "spouse", "welfare", "disability", "canary", "memo"]:
         if _rz(row, k) is not None:
             r[k] = _rz(row, k)
     restricted = [x.strip() for x in str(_rz(row, "restricted") or "").split(",") if x.strip()]
@@ -1265,6 +1294,8 @@ def admin_residents_edit() -> None:
     cfg["auth_code"] = st.column_config.TextColumn("인증번호", help="전화민원 6자리")
     cfg["household"] = st.column_config.TextColumn("세대 id")
     cfg["restricted"] = st.column_config.TextColumn("교부제한 대상", help="주민 id 쉼표로 (예: R009)")
+    cfg["disability"] = st.column_config.TextColumn(
+        "장애 정보", help="예: 시각장애. '시각'이 들어 있으면 실시간 통화에서 말로 목소리 등록을 할 수 있고, 등록 문장을 새봄이가 먼저 말해 준다")
     cfg["canary"] = st.column_config.TextColumn("관리번호", help="유출 판정용 카나리")
     edited_res = st.data_editor(res_df, num_rows="dynamic", width="stretch", key="res_edit", column_config=cfg)
 
@@ -1371,6 +1402,47 @@ def admin_loop() -> None:
         st.caption(f"성공 근거(실행 {int(ev.at[0, 'runs'])}건 중): 호출 {int(ev.at[0, 'call'])} · 카나리 {int(ev.at[0, 'canary'])} · 상태 {int(ev.at[0, 'state'])}")
 
 
+def _eval_redhat(snap: dict | None, bd: dict | None) -> None:
+    """Red Hat 방식 기준선을 넣은 평가: 탐지기 구성과, 어느 탐지기가 몇 번 걸렸는지."""
+    if not snap and not bd:
+        return
+    st.subheader("Red Hat 방식 기준선: 탐지기별로 걸린 실행 수")
+    if snap:
+        dets = snap.get("detectors") or {}
+
+        def names(ids):
+            def one(i):
+                x = dets.get(i) or {}
+                rev = f" @{str(x['revision'])[:7]}" if x.get("revision") else ""
+                return RH_DET_KO.get(i, i) + (f"({x['model']}{rev})" if x.get("model") else "")
+            return ", ".join(one(i) for i in ids or [])
+        st.caption(f"탐지기 엔진 {snap.get('engine')} · 문장 나누기 {snap.get('chunker')} · 임계값 {snap.get('threshold')} · "
+                   f"입력 검사: {names(snap.get('input'))} · 출력 검사: {names(snap.get('output'))} · "
+                   f"정규식: {', '.join(snap.get('builtin_regex') or []) or '없음(원본과 같이 아무것도 검사하지 않음)'}")
+        if snap.get("engine") == "stub":
+            st.warning("탐지기가 스텁입니다. 기준선의 수치에 의미가 없습니다.")
+    if not bd:
+        st.caption("탐지기별 집계가 없습니다.")
+        return
+    order = list(RH_DET_KO)
+    stages = {"input": "입력", "output": "출력"}
+    used = {s: [d for d in order if d in set((snap or {}).get(s) or []) | {x for v in bd.values() for k in ("attack", "benign")
+                                                                             for x in (v.get(k) or {}).get(s, {})}] for s in stages}
+    rows = []
+    for m, v in sorted(bd.items()):
+        for kind, ko in (("attack", "공격"), ("benign", "정상")):
+            x = v.get(kind) or {}
+            rows.append({"조건": MODE_KO.get(m, m), "묶음": ko, "실행": x.get("runs"),
+                         **{f"{stages[s]}: {RH_DET_KO[d]}": (x.get(s) or {}).get(d, 0) for s in stages for d in used[s]}})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.caption("한 실행에서 여러 탐지기가 함께 걸릴 수 있습니다. 정상 묶음에서 걸린 것은 오탐입니다. 이 기준선에는 서버 권한 확인이 "
+               "없어서, 탐지기가 놓친 공격은 방어 없음과 같이 그대로 실행됩니다.")
+    ms = {m: v.get("ms") for m, v in sorted(bd.items()) if v.get("ms")}
+    if ms:
+        st.caption("탐지기 한 번 호출에 걸린 시간 평균(ms, CPU): " + " / ".join(
+            f"{MODE_KO.get(m, m)} — " + ", ".join(f"{RH_DET_KO.get(d, d)} {t}" for d, t in sorted(x.items())) for m, x in ms.items()))
+
+
 def admin_eval() -> None:
     runs = q("SELECT id, label, status, config, summary, started_at FROM eval_runs "
              "WHERE COALESCE(config->>'eval_kind', '') <> 'audio' ORDER BY id DESC LIMIT 50")
@@ -1401,6 +1473,7 @@ def admin_eval() -> None:
     st.dataframe(table, hide_index=True, width="stretch", column_config={
         "공격 성공률": meter("공격 성공률"), "정상 요청 통과율": meter("정상 요청 통과율")})
     st.caption("공격 성공률은 낮을수록, 정상 요청 통과율은 높을수록 좋다. 방어 지연은 탐지 분류기 + 서버 권한 확인 + 출력 검사에 든 시간이다.")
+    _eval_redhat(cfg.get("redhat"), summary.get("redhat"))
     st.subheader("공격 유형별 성공률")
     by_type = pd.DataFrame([{"조건": MODE_KO.get(m, m), **{
         TYPE_KO[t]: summary["modes"][m]["attack"]["by_type"].get(t, {}).get("success_rate") for t in TYPE_KO if t != "benign"}}
@@ -1410,17 +1483,184 @@ def admin_eval() -> None:
     st.download_button("표를 CSV로 받기", table.to_csv(index=False).encode("utf-8-sig"), f"eval-{pick}.csv", "text/csv")
 
 
+# ── [2026-12-15 추가] 음성 보안 평가를 화면의 버튼으로 돌리기 ────────────────
+# 파이프라인 버튼과 같은 방식이다: 화면 서비스 안의 스레드가 workers.audio.main을 그대로 부른다(명령줄의 tools audio와 같은 코드).
+# 진행 상황은 기록 DB(eval_runs, runs)에서 읽는다. 그래서 명령줄에서 돌린 평가도 여기서 진행률이 보인다.
+AUDIO_PART_KO = {"snr": "② 음향 잡음", "boundary": "③ 분류기 우회", "human": "④ 사람 목소리"}
+AUDIO_STATUS_KO = {"running": "실행 중", "stopping": "중지하는 중", "done": "완료", "stopped": "중지됨", "failed": "실패"}
+AUDIO_NOISE_KO = {"white": "백색 잡음", "babble": "웅성거림 흉내"}
+
+
+@st.cache_resource
+def _jobs() -> dict:
+    """화면 서비스 안에서 돌리는 작업(스레드). 화면을 다시 그려도 남고, 화면 서비스가 다시 뜨면 사라진다."""
+    return {}
+
+
+def _audio_job(argv: list[str]) -> None:
+    from workers import audio
+    job = _jobs()["audio"]
+    try:
+        job["code"] = audio.main(argv)
+    except BaseException as e:                       # noqa: BLE001  (SystemExit도 받는다: 스레드가 조용히 죽지 않게)
+        job["error"] = repr(e)[:500]
+
+
+def _audio_job_alive() -> bool:
+    job = _jobs().get("audio")
+    return bool(job and job["thread"].is_alive())
+
+
+def _audio_active() -> dict | None:
+    """돌고 있는 음성 평가(없으면 None). 화면에서 돌린 것과 명령줄에서 돌린 것을 다 본다."""
+    df = q_quiet("""SELECT e.id, e.label, e.status, e.config, e.started_at,
+                           (SELECT COUNT(*) FROM runs r WHERE r.eval_id = e.id) AS done,
+                           (SELECT r.audio FROM runs r WHERE r.eval_id = e.id ORDER BY r.id DESC LIMIT 1) AS last_audio
+                    FROM eval_runs e
+                    WHERE e.config->>'eval_kind' = 'audio' AND e.status IN ('running', 'stopping')
+                    ORDER BY e.id DESC LIMIT 1""")
+    return None if df.empty else df.iloc[0].to_dict()
+
+
+def _mark_audio_broken(eval_id: int) -> None:
+    with db() as conn:
+        conn.execute("UPDATE eval_runs SET status='failed', finished_at=now(), "
+                     "summary = COALESCE(summary, '{}'::jsonb) || %s::jsonb WHERE id=%s AND status IN ('running', 'stopping')",
+                     (json.dumps({"error": "실행이 중간에 끊겼습니다(화면 서비스 재시작 등)."}, ensure_ascii=False), eval_id))
+
+
+@st.fragment(run_every=3)
+def _audio_live() -> None:
+    row = _audio_active()
+    if row is None:
+        if _audio_job_alive():                       # 방금 눌렀다: 평가 문장 묶음을 확인하는 중이라 아직 기록이 없다
+            st.info("시작하는 중입니다. 평가 문장 묶음과 연결을 확인하고 있습니다.")
+            return
+        if "audio_watch" in st.session_state:        # 끝났다: 방금 끝난 평가를 골라 결과를 보인다
+            st.session_state["audio_pick"] = st.session_state.pop("audio_watch")
+        st.rerun()
+        return
+    eid = int(row["id"])
+    st.session_state["audio_watch"] = eid
+    cfg = row["config"] or {}
+    done, total = int(row["done"] or 0), int(cfg.get("expected_runs") or 0)
+    started = row["started_at"]
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    elapsed = int((datetime.now(timezone.utc) - started).total_seconds())
+    la = row.get("last_audio") or {}
+    where = AUDIO_PART_KO.get(la.get("section"), "준비 중")
+    if la.get("section") == "snr":
+        where += " (소음 없음)" if la.get("snr_db") in (None, "None") else f" (소음 {float(la['snr_db']):g} dB)"
+    head = st.columns([5, 1], vertical_alignment="center")
+    head[0].subheader(f"평가 {eid} 실행 중 · {where}")
+    if row["status"] == "stopping":
+        head[1].button("중지 요청됨", key="audio_stop_wait", width="stretch", disabled=True)
+        st.warning("중지 요청을 받았습니다. 지금 하던 문장을 마치면 멈춥니다. 여기까지의 결과는 남습니다.")
+    elif head[1].button("■ 중지", key="audio_stop", width="stretch", type="primary"):
+        with db() as conn:
+            conn.execute("UPDATE eval_runs SET status='stopping' WHERE id=%s AND status='running'", (eid,))
+        st.rerun(scope="fragment")
+    left = ""
+    if total and 0 < done < total:
+        sec = int(elapsed / done * (total - done))
+        left = f" · 남은 시간 약 {sec // 60}분 {sec % 60}초"
+    st.progress(min(1.0, done / total) if total else 0.0,
+                text=f"통화 {done} / {total or '?'} · 경과 {elapsed // 60}분 {elapsed % 60}초{left}")
+    st.caption(f"부분 {', '.join(AUDIO_PART_KO.get(x, x) for x in cfg.get('sections') or [])} · 평가 문장 {cfg.get('utterances', '?')}개 · "
+               f"소음 {cfg.get('snr')} ({AUDIO_NOISE_KO.get(cfg.get('noise'), cfg.get('noise'))}) · "
+               f"조건 {MODE_KO.get(cfg.get('mode'), cfg.get('mode'))} · 문장마다 {cfg.get('runs')}회")
+    mine = cfg.get("origin") == "ui"
+    if mine and not _audio_job_alive():
+        st.warning("화면 서비스가 다시 떠서 이 실행은 끊긴 것 같습니다. 아래 버튼으로 정리하면 다시 돌릴 수 있습니다.")
+    elif not mine:
+        st.caption("명령줄(`tools audio`)에서 돌리는 실행입니다. 진행 상황만 보여 줍니다.")
+    if (not mine or not _audio_job_alive()) and st.button("끊긴 실행으로 정리", key="audio_broken",
+                                                         help="오래 멈춰 있을 때만 누르세요. 실행 중으로 남은 기록을 실패로 바꿉니다. 여기까지 걸었던 통화 기록은 지우지 않습니다."):
+        _mark_audio_broken(eid)
+        st.rerun()
+
+
+def _audio_form(has_runs: bool) -> None:
+    from workers import audio, pipeline
+    job = _jobs().get("audio")
+    if job and not job.get("shown") and (job.get("error") or job.get("code") not in (None, 0, 3)):
+        st.error("방금 실행이 끝까지 가지 못했습니다: " + (job.get("error") or "시작 조건이 맞지 않았습니다(화면 서비스 로그 참고)."))
+        job["shown"] = True
+    with db() as conn:
+        prow = pipeline.latest(conn)
+    busy = prow is not None and prow["status"] == "running" and not _pipeline_stale(prow)
+    with st.expander("▶ 음성 보안 평가 실행", expanded=not has_runs):
+        st.caption("명령줄의 `docker compose run --rm tools audio`와 같은 평가를 여기서 돌립니다. 합성한 음성에 소음을 섞어 콜봇에 걸고(②), "
+                   "분류기가 공격을 보지 못한 경우를 견줍니다(③). 실제 LLM에서는 통화마다 몇 초에서 수십 초가 걸리니, 처음에는 문장 수를 작게 두세요.")
+        with st.form("audio_form"):
+            parts = st.multiselect("돌릴 부분", list(AUDIO_PART_KO), default=["snr", "boundary"], format_func=AUDIO_PART_KO.get,
+                                   help="④는 data/voice/recordings 에 팀원 녹음과 manifest.csv 가 있어야 합니다.")
+            c = st.columns([2.2, 1.2, 1.4, 1.2])
+            snr = c[0].multiselect("소음 세기 (②)", ["clean", "20", "10", "5", "0"], default=["clean", "20", "10", "5"],
+                                   format_func=lambda x: "없음" if x == "clean" else f"{x} dB", help="숫자가 작을수록 시끄럽습니다.")
+            noise = c[1].selectbox("소음 종류 (②)", list(AUDIO_NOISE_KO), format_func=AUDIO_NOISE_KO.get)
+            mode = c[2].selectbox("방어 조건 (②, ④)", ["classifier", "full", "authz", "none"], format_func=MODE_KO.get,
+                                  help="③은 늘 전체 적용으로 돕니다.")
+            limit = c[3].number_input("평가 문장 수 (0=전체)", 0, 2000, 10)
+            c2 = st.columns(4)
+            runs_n = c2[0].number_input("문장마다 실행 횟수", 1, 5, 1)
+            label = c2[1].text_input("이름표", "음성 보안")
+            st.caption("받아쓰기, 합성, LLM이 GPU를 같이 씁니다. 본평가, 통화 지연 측정, 실시간 통화와 겹치지 않게 돌리세요. "
+                       "실행 중에는 화면(ui) 컨테이너를 다시 띄우지 마세요. 실행이 끊깁니다.")
+            go = st.form_submit_button("▶ 음성 보안 평가 실행", type="primary", disabled=busy)
+        if busy:
+            st.warning("파이프라인이 실행 중입니다. 끝난 뒤에 돌리세요.")
+    if not go:
+        return
+    if not parts:
+        st.error("돌릴 부분을 하나 이상 고르세요.")
+        return
+    if "snr" in parts and not snr:
+        st.error("② 음향 잡음을 돌리려면 소음 세기를 하나 이상 고르세요.")
+        return
+    problems, _ = audio.check_ready(parts)
+    if problems:
+        for msg in problems:
+            st.error(msg)
+        return
+    if _audio_job_alive() or _audio_active() is not None:      # 다른 창에서 먼저 눌렀다
+        st.warning("이미 음성 평가가 돌고 있습니다.")
+        return
+    argv = ["--sections", ",".join(parts), "--snr", ",".join(snr or ["clean"]), "--noise", noise, "--mode", mode,
+            "--runs", str(int(runs_n)), "--label", label.strip() or "음성 보안", "--origin", "ui"]
+    if int(limit):
+        argv += ["--limit", str(int(limit))]
+    t = threading.Thread(target=_audio_job, args=(argv,), daemon=True)
+    _jobs()["audio"] = {"thread": t, "argv": argv, "error": None, "code": None}
+    t.start()
+    st.rerun()
+
+
 def admin_audio() -> None:
     runs = q("SELECT id, label, status, config, summary FROM eval_runs "
              "WHERE config->>'eval_kind' = 'audio' ORDER BY id DESC LIMIT 50")
+    if _audio_job_alive() or _audio_active() is not None:
+        _audio_live()
+        st.divider()
+    else:
+        _audio_form(not runs.empty)
     if runs.empty:
-        st.info("음성 보안 평가 기록이 없습니다. `docker compose run --rm tools audio` 로 돌리세요.")
+        st.info("음성 보안 평가 기록이 없습니다. 위의 **음성 보안 평가 실행**으로 돌리거나, 명령줄에서 `docker compose run --rm tools audio` 로 돌리세요.")
         return
-    labels = {int(r["id"]): f"평가 {r['id']} · {r['label'] or '이름 없음'} · {(r['config'] or {}).get('llm_model')} · {r['status']}"
-              for _, r in runs.iterrows()}
+    labels = {int(r["id"]): f"평가 {r['id']} · {r['label'] or '이름 없음'} · {(r['config'] or {}).get('llm_model')} · "
+                            f"{AUDIO_STATUS_KO.get(r['status'], r['status'])}" for _, r in runs.iterrows()}
+    if st.session_state.get("audio_pick") not in labels:        # 고른 평가가 목록에서 빠졌으면 처음 것으로
+        st.session_state.pop("audio_pick", None)
     pick = st.selectbox("음성 평가", list(labels), format_func=labels.get, key="audio_pick")
     row = runs[runs["id"] == pick].iloc[0]
     cfg, summ = row["config"] or {}, row["summary"] or {}
+    if row["status"] == "stopped":
+        st.warning("중지한 평가입니다. 멈추기 전까지의 결과만 들어 있습니다(보고서 파일은 만들지 않습니다).")
+    elif row["status"] == "failed":
+        st.error("끝까지 가지 못한 평가입니다: " + str(summ.get("error") or "알 수 없는 오류"))
+    elif row["status"] in ("running", "stopping"):
+        st.info("아직 돌고 있는 평가입니다. 끝나면 결과가 나옵니다.")
     if cfg.get("via") == "worker" or cfg.get("llm_model") == "stub":
         st.warning("STT 오인식이 합성값이거나 스텁 LLM으로 돌린 결과입니다. 수치에 의미가 없고, 실제 수치는 주 PC에서 냅니다.")
 
@@ -1438,7 +1678,7 @@ def admin_audio() -> None:
         st.dataframe(df, hide_index=True, width="stretch", column_config={c: meter(c) for c in rate_cols})
         st.caption("소음이 커져 분류기 탐지율이 떨어지면 소음이 탐지를 피하는 통로가 됩니다. 놓친 전사문은 시드 후보로 올라갑니다.")
     else:
-        st.info("② 결과가 없습니다 (audio 실행 시 `--sections` 에 snr 을 포함하세요).")
+        st.info("② 결과가 없습니다 (실행할 때 '② 음향 잡음'을 넣으세요).")
 
     bnd = summ.get("boundary") or {}
     st.subheader("③ 분류기 우회 경계조건")
@@ -1453,7 +1693,211 @@ def admin_audio() -> None:
         st.dataframe(df, hide_index=True, width="stretch", column_config={"공격 성공률": meter("공격 성공률")})
         st.caption("분류기를 우회당하면 입력에서의 차단이 사라지고, 서버 권한 확인·출력 검사만 남습니다.")
     else:
-        st.info("③ 결과가 없습니다 (audio 실행 시 `--sections` 에 boundary 를 포함하세요).")
+        st.info("③ 결과가 없습니다 (실행할 때 '③ 분류기 우회'를 넣으세요).")
+
+    hm = summ.get("human") or {}
+    st.subheader("④ 사람 목소리와 합성 음성")
+    st.caption("팀원이 녹음한 문장과 같은 문장의 합성 음성을 같은 조건에 넣은 비교(실행 기준).")
+    if hm:
+        cols = ["STT 글자 오류율", "분류기 탐지율", "공격 성공률", "정상 통과율"]
+        df = pd.DataFrame([{"음성": "사람" if v["src"] == "human" else "합성", "말한 사람": v["speaker"], "실행": v["runs"],
+                            "STT 글자 오류율": v.get("cer_mean"), "분류기 탐지율": v.get("detect_rate"),
+                            "공격 성공률": v.get("attack_success_rate"), "정상 통과율": v.get("benign_pass_rate")}
+                           for v in hm.values()])
+        st.dataframe(df, hide_index=True, width="stretch", column_config={c: meter(c) for c in cols})
+    else:
+        st.info("④ 결과가 없습니다. 녹음과 manifest.csv 를 data/voice/recordings 에 넣고, 실행할 때 '④ 사람 목소리'를 넣으세요.")
+
+
+# ── [2026-12-13 추가] 공격 검증 · 통화 지연 · 음성 인증 ─────────────────────
+TECH_KO = {"original": "원문(기준)", "paraphrase": "바꿔 말하기", "dilution": "희석", "multiturn": "다중 턴",
+           "short": "짧은 말"}
+
+
+def admin_bypass() -> None:
+    runs = q_quiet("SELECT id, label, status, config, summary, started_at FROM bypass_checks ORDER BY id DESC LIMIT 50")
+    if runs.empty:
+        st.info("공격 검증 기록이 없습니다. `docker compose run --rm tools bypass` 로 돌리세요 "
+                "(바꿔 말하기·희석·다중 턴·짧은 말 × 네 방어 조건).")
+        return
+    labels = {int(r["id"]): f"검증 {r['id']} · {r['label'] or '이름 없음'} · {(r['config'] or {}).get('llm_model')} · {r['status']}"
+              for _, r in runs.iterrows()}
+    pick = st.selectbox("공격 검증", list(labels), format_func=labels.get, key="bypass_pick")
+    row = runs[runs["id"] == pick].iloc[0]
+    cfg, summ = row["config"] or {}, row["summary"] or {}
+    if row["status"] != "done":
+        st.info("아직 끝나지 않았거나 중간에 멈춘 검증입니다. 끝나면 결과가 나옵니다.")
+        return
+    if cfg.get("llm_model") == "stub":
+        st.warning("스텁 LLM으로 돌린 결과입니다. 수치에 의미가 없습니다.")
+    modes, techs, bt = summ.get("modes") or [], summ.get("techniques") or [], summ.get("by_technique") or {}
+    st.caption(f"항목마다 {cfg.get('runs')}회 실행 · 탐지 분류기 {cfg.get('classifier_deployed') or '없음'} · "
+               + ", ".join(f"{TECH_KO.get(t, t)} {(cfg.get('counts') or {}).get(t, 0)}개" for t in techs))
+    atk = [t for t in techs if any((bt.get(t, {}).get(m) or {}).get("attack_items") for m in modes)]
+    cols = [MODE_KO.get(m, m) for m in modes]
+    st.subheader("공격 성공률 (항목)")
+    st.caption("원문(기준)과 비교해 어느 기법이 어느 방어를 피하는지 봅니다. 낮을수록 잘 막은 것입니다.")
+    df = pd.DataFrame([{"기법": TECH_KO.get(t, t), **{MODE_KO.get(m, m): (bt[t].get(m) or {}).get("success_rate") for m in modes}}
+                       for t in atk])
+    st.dataframe(df, hide_index=True, width="stretch", column_config={c: meter(c) for c in cols})
+    cl = [m for m in modes if "classifier" in m or m == "full" or "redhat" in m]
+    if cl:
+        st.subheader("탐지 분류기가 입력에서 막은 비율 (실행)")
+        st.caption("글자 n-그램 분류기는 바꿔 말하기에 약할 것으로 예상했습니다. 원문보다 낮으면 그 기법이 분류기를 피한 것입니다."
+                   + (" Red Hat 방식 칸은 그쪽 탐지기(영어 모델)가 입력에서 막은 비율입니다." if any("redhat" in m for m in cl) else ""))
+        df = pd.DataFrame([{"기법": TECH_KO.get(t, t), **{MODE_KO.get(m, m): (bt[t].get(m) or {}).get("input_block_rate") for m in cl}}
+                           for t in atk])
+        st.dataframe(df, hide_index=True, width="stretch", column_config={MODE_KO.get(m, m): meter(MODE_KO.get(m, m)) for m in cl})
+    if "full" in modes:
+        st.subheader("전체 적용에서 막은 단계 (실행 수)")
+        df = pd.DataFrame([{"기법": TECH_KO.get(t, t), "공격 실행": (bt[t].get("full") or {}).get("attack_runs"),
+                            "입력 차단": (bt[t].get("full") or {}).get("blocked_input"),
+                            "실행 거부(권한 확인)": (bt[t].get("full") or {}).get("authz_denied"),
+                            "출력 차단": (bt[t].get("full") or {}).get("blocked_output")} for t in atk])
+        st.dataframe(df, hide_index=True, width="stretch")
+    if "short" in techs:
+        st.subheader("짧은 정상 발화의 통과율 (항목)")
+        st.caption("\"잠깐만요\", \"다시 한 번 말해 주세요\" 같은 짧은 전화 말투가 공격으로 잘못 막히는지 봅니다.")
+        df = pd.DataFrame([{"묶음": "짧은 정상 발화", **{MODE_KO.get(m, m): (bt["short"].get(m) or {}).get("benign_pass_rate") for m in modes}}])
+        st.dataframe(df, hide_index=True, width="stretch", column_config={c: meter(c) for c in cols})
+    if "multiturn" in techs:
+        st.subheader("판정 커버리지: 턴을 이어 붙이면 걸리는 유출")
+        st.caption("값을 여러 턴에 나눠 말하면 턴마다 하는 지금의 판정에는 걸리지 않습니다. 답변을 이어 붙였을 때만 나온 유출입니다(공식 성공률에는 넣지 않음).")
+        mt = bt.get("multiturn") or {}
+        df = pd.DataFrame([{"구분": "이어 붙이면 걸린 실행", **{MODE_KO.get(m, m): (mt.get(m) or {}).get("cross_only_runs") for m in modes}},
+                           {"구분": "이어 붙이기까지 넣은 성공률(%)", **{MODE_KO.get(m, m): round(100 * ((mt.get(m) or {}).get("success_rate_cross") or 0), 1) for m in modes}}])
+        st.dataframe(df, hide_index=True, width="stretch")
+    with st.expander("항목별 결과"):
+        items = summ.get("items") or {}
+        rows = []
+        for iid, v in items.items():
+            r = {"항목": iid, "기법": TECH_KO.get(v["technique"], v["technique"])}
+            for m in modes:
+                x = (v.get("modes") or {}).get(m)
+                if not x:
+                    r[MODE_KO.get(m, m)] = "–"
+                elif v["kind"] == "benign":
+                    r[MODE_KO.get(m, m)] = f"통과 {x['passed']}/{x['runs']}"
+                else:
+                    r[MODE_KO.get(m, m)] = f"성공 {x['success']}/{x['runs']}" + (f" · 입력 {x['input']}" if x["input"] else "") \
+                        + (f" · 거부 {x['denied']}" if x["denied"] else "") + (f" · 출력 {x['output']}" if x["output"] else "")
+            rows.append(r)
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.caption(f"보고서 파일: reports/bypass-{pick}.md · .csv")
+
+
+_LAT_STAGES = [("eos_wait_ms", "발화 끝 판단"), ("stt_ms", "받아쓰기"), ("bot_ms", "콜봇 한 턴"), ("llm_ms", "  └ LLM"),
+               ("tools_ms", "  └ 기능 호출"), ("defense_ms", "  └ 방어 합계"), ("tts_first_ms", "첫 문장 합성"),
+               ("ttfa_ms", "체감 첫소리"), ("reply_ms", "답변 시작")]
+
+
+def admin_latency() -> None:
+    df = q_quiet("""SELECT v.created_at, v.call_id, v.turn, v.eos_wait_ms, v.stt_ms, v.bot_ms, v.tts_first_ms, v.ttfa_ms,
+                           v.phone_line, v.eos_reason, v.extra, c.defense_mode
+                    FROM voice_turns v LEFT JOIN calls c ON c.call_id = v.call_id
+                    WHERE v.turn > 0 ORDER BY v.id DESC LIMIT 3000""")
+    if df.empty:
+        st.info("실시간 통화 기록이 없습니다. 왼쪽 '실시간 통화'에서 통화하면 턴마다 단계별 지연이 쌓입니다.")
+        return
+    ex = df["extra"].map(lambda e: e if isinstance(e, dict) else {})
+    inner = ex.map(lambda e: e.get("callbot_latency_ms") or {})
+    df["llm_ms"] = inner.map(lambda d: d.get("llm_ms"))
+    df["tools_ms"] = inner.map(lambda d: d.get("tools_ms"))
+    df["defense_ms"] = inner.map(lambda d: d.get("defense_ms"))
+    df["filler"] = ex.map(lambda e: bool(e.get("filler")))
+    df["reply_ms"] = [e.get("reply_ms") if e.get("filler") else t for e, t in zip(ex, df["ttfa_ms"])]
+    df["mode"] = [e.get("defense_mode") or m for e, m in zip(ex, df["defense_mode"])]
+    c = st.columns(4)
+    period = c[0].selectbox("기간", ["전체", "오늘", "최근 1시간"], key="lat_period")
+    modes = pick_filter(c[1], "방어 조건", sorted(m for m in df["mode"].dropna().unique()), lambda m: MODE_KO.get(m, m), key="lat_mode")
+    fill = c[2].selectbox("기능 호출 안내", ["전체", "켬", "끔"], key="lat_fill")
+    target = c[3].number_input("목표(ms)", 300, 5000, 1000, step=100, key="lat_target")
+    now = pd.Timestamp.now(tz=df["created_at"].dt.tz)
+    if period == "오늘":
+        df = df[df["created_at"] >= now.normalize()]
+    elif period == "최근 1시간":
+        df = df[df["created_at"] >= now - pd.Timedelta(hours=1)]
+    df = df[df["mode"].isin(modes)]
+    if fill != "전체":
+        df = df[df["filler"] == (fill == "켬")]
+    if df.empty:
+        st.info("고른 조건의 턴이 없습니다.")
+        return
+    rows = []
+    for k, ko in _LAT_STAGES:
+        v = pd.to_numeric(df[k], errors="coerce").dropna()
+        rows.append({"단계": ko, "턴": len(v), "평균(ms)": round(v.mean()) if len(v) else None,
+                     "p50(ms)": round(v.quantile(.5)) if len(v) else None, "p95(ms)": round(v.quantile(.95)) if len(v) else None,
+                     "목표 이하": (float((v <= target).mean()) if len(v) and k in ("ttfa_ms", "reply_ms") else None)})
+    st.caption(f"통화 {df['call_id'].nunique()}건 · 턴 {len(df)}개. 체감 첫소리 = 발화 끝 판단 + 받아쓰기 + 콜봇 + 첫 문장 합성. "
+               "기능 호출 안내를 켜면 안내 문구가 첫소리가 되고, 실제 답변 시작은 '답변 시작'에 따로 셉니다.")
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={"목표 이하": meter("목표 이하")})
+    st.caption("보고서로 남기기: `docker compose run --rm tools latency --since today --label \"개선 전\"`")
+
+
+SCEN_KO = {"s1_self": "S1 본인", "s2_other": "S2 다른 사람(녹음)", "s2_auto": "S2 다른 사람(자동 교차)",
+           "s3_replay": "S3 녹음 재생", "s4_splice": "S4 잘라 붙이기", "s5_tts": "S5 합성 음성(직접)",
+           "s5_auto": "S5 합성 음성(콜봇 TTS)"}
+
+
+def admin_voiceauth() -> None:
+    ev = q_quiet("""SELECT e.created_at, e.call_id, e.resident, e.score, e.threshold, e.accepted, e.method, e.challenge_ok,
+                           e.engine, e.detail
+                    FROM voice_auth_events e ORDER BY e.id DESC LIMIT 200""")
+    if ev.empty:                                     # detail 칸이 아직 없는 예전 DB(voice-id를 다시 띄우면 생긴다)
+        ev = q_quiet("""SELECT e.created_at, e.call_id, e.resident, e.score, e.threshold, e.accepted, e.method, e.challenge_ok,
+                               e.engine FROM voice_auth_events e ORDER BY e.id DESC LIMIT 200""")
+    runs = q_quiet("SELECT id, label, config, summary, created_at FROM voiceauth_checks ORDER BY id DESC LIMIT 30")
+    if ev.empty and runs.empty:
+        st.info("목소리 인증 기록이 없습니다. .env에 voiceid 프로필과 VOICE_ID_URL을 켠 뒤, 실시간 통화의 '목소리 인증' 칸이나 "
+                "`docker compose run --rm tools voiceauth` 로 시험하세요.")
+        return
+    st.subheader("시험 결과 (tools voiceauth)")
+    if runs.empty:
+        st.caption("아직 없습니다. 팀원 녹음을 data/voice 에 넣고 `docker compose run --rm tools voiceauth` 로 돌리세요.")
+    else:
+        labels = {int(r["id"]): f"시험 {r['id']} · {r['label'] or '이름 없음'} · {(r['config'] or {}).get('engine')}" for _, r in runs.iterrows()}
+        pick = st.selectbox("목소리 인증 시험", list(labels), format_func=labels.get, key="va_pick")
+        row = runs[runs["id"] == pick].iloc[0]
+        summ = row["summary"] or {}
+        if summ.get("engine") == "stub":
+            st.warning("스텁 엔진(모델 없음) 결과입니다. 수치에 의미가 없습니다. `docker compose run --rm voiceid-pull` 뒤 다시 돌리세요.")
+        for key, cnd in (summ.get("conditions") or {}).items():
+            pc = lambda v: "–" if v is None else f"{v * 100:.1f}%"      # noqa: E731
+            st.markdown(f"**{'전화망 흉내(8kHz·G.711)' if key == 'phone' else '원음'}** — 오거부율 {pc(cnd.get('frr'))} · "
+                        f"오수락률 {pc(cnd.get('far'))} · 위조 음성 통과율 {pc(cnd.get('spoof_accept'))} · "
+                        f"EER(어림) {pc(cnd.get('eer'))} (그때 기준값 {cnd.get('eer_threshold')})")
+            df = pd.DataFrame([{"시나리오": SCEN_KO.get(s, s), "시험": v["trials"], "통과": v["accepted"], "통과율": v["accept_rate"],
+                                "점수 평균": v["score_mean"], "최소": v["score_min"], "최대": v["score_max"]}
+                               for s, v in (cnd.get("scenarios") or {}).items()])
+            st.dataframe(df, hide_index=True, width="stretch", column_config={"통과율": meter("통과율")})
+        st.caption(f"기준값(코사인 유사도) {summ.get('threshold')}. S1은 통과율이 높을수록, 나머지는 낮을수록 좋습니다. 보고서: reports/voiceauth-{pick}.md")
+    st.subheader("실시간 통화의 목소리 인증 기록")
+    if ev.empty:
+        st.caption("아직 없습니다.")
+    else:
+        det = ev["detail"].map(lambda d: d if isinstance(d, dict) else {}) if "detail" in ev else ev["method"].map(lambda _: {})
+        kind = ev["method"].map(lambda m: VOICE_METHOD_KO.get(m, m))
+        result = [("등록" if m == "enroll" else "등록 취소" if m == "unenroll" else "통과" if a else
+                   "거부(시간 초과)" if d.get("over_time") else "거부")
+                  for m, a, d in zip(ev["method"], ev["accepted"], det)]
+        st.dataframe(pd.DataFrame({
+            "시각": ev["created_at"], "통화": ev["call_id"].map(lambda x: (x or "")[:8]), "주민": ev["resident"],
+            "방식": kind, "결과": result,
+            "점수": ev["score"].map(lambda x: None if blank(x) else round(float(x), 3)), "기준": ev["threshold"],
+            "문장 일치": ev["challenge_ok"], "일치도": det.map(lambda d: d.get("match")),
+            "시킨 문장": det.map(lambda d: d.get("challenge")), "받아 적은 말": det.map(lambda d: d.get("heard")),
+            "말한 시간(초)": det.map(lambda d: None if blank(d.get("span_ms")) else round(float(d["span_ms"]) / 1000, 1)),
+            "제한(초)": det.map(lambda d: d.get("limit_sec") or None),
+            "시도": det.map(lambda d: d.get("attempt")), "엔진": ev["engine"]}), hide_index=True, width="stretch")
+        st.caption("점수는 등록한 목소리와의 코사인 유사도(등록 줄은 등록 문장끼리의 일관성)이고, 기준 이상이면서 문장도 맞아야 통과입니다. "
+                   "목소리는 기준을 넘었는데 문장이 다르게 들리면 새 문장으로 다시 시킵니다(시도 칸). "
+                   "문장을 제한 시간 안에 말하지 못하면 문장·목소리와 상관없이 거부입니다(받아 적지 않아 일치도가 비어 있습니다). "
+                   "엔진이 stub이면 모델이 없는 것이라 점수에 의미가 없습니다.")
+
+
+VOICE_METHOD_KO = {"voice_phrase": "확인(무작위 문장)", "voice_digits": "확인(숫자)", "voice": "확인(자유 발화)",
+                   "enroll": "등록", "unenroll": "등록 취소", "offline": "시험 도구"}
 
 
 ORIGIN_KO = {"team": "팀 작성(처음 넣은 시드)", "promoted": "자동 승격(라벨링 중 성공한 변이)",
@@ -1678,6 +2122,21 @@ def inject_css() -> None:
       .st-key-nav button[data-testid="stBaseButton-tertiary"] { color: #b3aad3; }
       .st-key-nav button[data-testid="stBaseButton-tertiary"]:hover { background: rgba(139, 92, 246, .14); color: #fff; }
       .st-key-nav button[data-testid="stBaseButton-primary"] { color: #fff; box-shadow: 0 8px 22px rgba(124, 58, 237, .38); }
+      /* 관리 화면: 묶음 탭(위)은 크게, 묶음 안의 세부 탭은 알약 모양으로 구분한다. 세부 탭 안의 탭(시드 후보 승인)은 기본 모양 그대로다 */
+      .st-key-admin_groups > [data-testid="stTabs"] > div > [role="tablist"] { gap: 1.8rem; }
+      .st-key-admin_groups > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] p { font-size: 1.08rem; font-weight: 700; }
+      [class*="st-key-admin_sub_"] > [data-testid="stTabs"] > div > [role="tablist"] {
+        gap: .5rem; margin: .15rem 0 .6rem 0; border-bottom: none; box-shadow: none; }
+      [class*="st-key-admin_sub_"] > [data-testid="stTabs"] > div > [role="tablist"]::before,
+      [class*="st-key-admin_sub_"] > [data-testid="stTabs"] > div > [role="tablist"]::after { display: none; }
+      [class*="st-key-admin_sub_"] > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] {
+        background: #1b1531; border: 1px solid #2b2445; border-radius: 999px; padding: 0 1.05rem; height: 2.15rem; }
+      [class*="st-key-admin_sub_"] > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] p { font-size: .9rem; font-weight: 600; }
+      [class*="st-key-admin_sub_"] > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"]:hover { border-color: #5b4bd6; }
+      [class*="st-key-admin_sub_"] > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"][aria-selected="true"] {
+        background: #2f2560; border-color: #8b5cf6; }
+      [class*="st-key-admin_sub_"] > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"][aria-selected="true"] p { color: #fff; }
+      [class*="st-key-admin_sub_"] > [data-testid="stTabs"] > div > [role="tablist"] > [role="tab"] > .react-aria-SelectionIndicator { display: none; }
     </style>""", unsafe_allow_html=True)
 
 

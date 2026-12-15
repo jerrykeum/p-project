@@ -1,0 +1,38 @@
+[server]
+headless = true
+address = "0.0.0.0"
+port = 8501
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+
+# 화면 테마: 어두운 바탕 + 보라 계열 (팀 딥크크)
+[theme]
+base = "dark"
+primaryColor = "#8b5cf6"
+backgroundColor = "#0f0c1a"
+secondaryBackgroundColor = "#1b1630"
+textColor = "#ebe7f7"
+linkColor = "#b49cff"
+borderColor = "#2b2445"
+showWidgetBorder = true
+showSidebarBorder = true
+baseRadius = "0.65rem"
+buttonRadius = "0.6rem"
+headingFontSizes = ["2.2rem", "1.55rem", "1.25rem"]
+headingFontWeights = [800, 700, 600]
+metricValueFontSize = "1.9rem"
+metricValueFontWeight = 700
+codeTextColor = "#cdbcff"
+codeBackgroundColor = "#221a3a"
+dataframeBorderColor = "#2b2445"
+dataframeHeaderBackgroundColor = "#1d1833"
+dataframeHeaderTextColor = "#c9c0ea"
+
+[theme.sidebar]
+backgroundColor = "#130f22"
+secondaryBackgroundColor = "#1d1833"
+borderColor = "#262040"

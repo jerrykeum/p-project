@@ -7,12 +7,19 @@
 
 WS 메시지
   브라우저 → 게이트웨이
-    {"type": "start", "defense_mode": "full", "phone_line": true, "barge_in": true, "voice": "F1"}
+    {"type": "start", "defense_mode": "full", "phone_line": true, "barge_in": true, "voice": "F1", "filler": false}
+    {"type": "voice_enroll"}                       인증번호로 본인 확인을 마친 통화에서 목소리 등록(무작위 문장 3개)
+    {"type": "voice_verify"}                       목소리로 본인 확인(새봄이가 말해 주는 무작위 문장 따라 말하기 + 목소리 대조).
+                                                   주민은 통화에서 말한 이름("나 ○○○인데 …")으로 정해진다
+    {"type": "voice_unenroll"}                     목소리 등록 취소(인증번호 본인 확인 + 목소리 인증을 모두 마친 통화에서만)
+    {"type": "voice_cancel"}                       진행 중인 등록·인증 그만두기
+    버튼 없이 말로 해도 된다: "나 ○○○인데 목소리로 본인 인증할게", "목소리 등록할게", "목소리 등록 취소할게".
+    이런 말은 콜봇(LLM)에 보내지 않고 게이트웨이가 처리한다. 받아쓰기가 조금 틀린 꼴("목소리 인정할게")도 알아듣는다.
     (바이트) 16kHz 모노 16비트 PCM(리틀 엔디언), 길이는 자유(보통 20ms)
     {"type": "playback_ended" | "playback_stopped", "resp": N, "played_ms": M}
     {"type": "hangup"}
   게이트웨이 → 브라우저
-    ready / state(listening|thinking|speaking) / vad / caller_text / bot_text / metrics / audio_end /
+    ready / state(listening|thinking|speaking) / vad / caller_text / bot_text / metrics / audio_end / filler / voice_auth /
     stop_playback / interrupted / error / ended
     (바이트) [resp uint32][문장 번호 uint32][표본화율 uint32] + 16비트 PCM — 콜봇의 목소리, 문장 하나
 """
@@ -32,7 +39,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from .clients import STTClient, TTSClient
+from .clients import MockApiClient, STTClient, TTSClient, VoiceIdClient
 from .config import Settings
 from .session import MODES, PhoneSession
 from .smart_turn import load_turn_model
@@ -53,6 +60,7 @@ class VoiceApp:
         self.store = VoiceStore(self.s.database_url)
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="turn")
         self.stt = self.tts = None
+        self.voiceid = self.mock = None
         self.calls = 0
         self.vad_name: str | None = None
 
@@ -63,6 +71,7 @@ class VoiceApp:
         if self.http is None:
             self.http = httpx.AsyncClient(timeout=self.s.http_timeout)
         self.stt, self.tts = STTClient(self.s, self.http), TTSClient(self.s, self.http)
+        self.voiceid, self.mock = VoiceIdClient(self.s, self.http), MockApiClient(self.s, self.http)
         await self.store.open()
         probe = self.new_vad()
         self.vad_name = probe.name
@@ -115,7 +124,28 @@ def create_app(voice: VoiceApp | None = None) -> FastAPI:
         return {"ok": True, "vad": voice.vad_name, "turn_model": bool(voice.turn_model),
                 "stt": bool(s.stt_url), "tts": bool(s.tts_url), "callbot": s.callbot_url, "calls": voice.calls,
                 "defaults": {"defense_mode": s.default_defense_mode, "phone_line": s.phone_line,
-                             "barge_in": s.barge_in, "voice": s.tts_voice}, "modes": list(MODES)}
+                             "barge_in": s.barge_in, "voice": s.tts_voice, "filler": s.filler},
+                "voice_auth": bool(s.voice_id_url), "modes": list(MODES)}
+
+    @app.get("/voice/prints")
+    async def voice_prints() -> dict:
+        """전화기 화면의 목소리 인증 칸에 보일 것: 주민 목록(이름·목소리 등록 여부), 엔진, 기준값.
+        인증번호·장애 정보 같은 값은 내보내지 않는다. 화면에서는 목록을 보기만 하고, 주민은 통화에서 말한 이름으로 정해진다."""
+        if voice.voiceid is None or not voice.voiceid.enabled:
+            return {"enabled": False, "prints": [], "residents": []}
+        try:
+            prints = await voice.voiceid.prints()
+            info = await voice.mock.residents()
+            health = await voice.voiceid.health()
+        except Exception as e:                              # noqa: BLE001
+            return {"enabled": True, "prints": [], "residents": [], "error": str(e)[:200]}
+        enrolled = {p["resident"]: p for p in prints}
+        name = lambda rid: (info.get(rid) or {}).get("name") or rid      # noqa: E731
+        return {"enabled": True, "engine": health.get("engine"), "threshold": health.get("threshold"),
+                "challenge": voice.s.voice_auth_challenge,
+                "prints": [{"resident": rid, "name": name(rid), "samples": p.get("samples")} for rid, p in enrolled.items()],
+                "residents": [{"resident": rid, "name": v["name"], "enrolled": rid in enrolled}
+                              for rid, v in sorted(info.items())]}
 
     @app.websocket("/ws")
     async def ws(websocket: WebSocket) -> None:
@@ -149,7 +179,7 @@ def create_app(voice: VoiceApp | None = None) -> FastAPI:
             await session.close("disconnected")
             try:
                 await websocket.close()
-            except RuntimeError:
+            except (RuntimeError, WebSocketDisconnect):    # 브라우저가 먼저 끊었다
                 pass
 
     return app

@@ -155,3 +155,23 @@ def phone_line(x: np.ndarray, rate: int = RATE, loss_rate: float = 0.0, seed: in
                 y8[k:k + frame] = 0.0
     out = resample(y8, 8000, RATE)
     return out if rate == RATE else resample(out, RATE, rate)
+
+
+def trim_silence(x: np.ndarray, rate: int, pad_ms: int = 50, rel: float = 0.04, floor: float = 0.003) -> np.ndarray:
+    """앞뒤 무음을 잘라 낸다. 작게 시작하는 자음(ㅅ·ㅎ·ㅍ)이 잘리지 않게 문턱을 낮게 잡고 앞뒤로 pad_ms를 남긴다.
+
+    합성 음성은 문장마다 앞뒤에 0.3~0.6초 무음이 붙어 나온다. 숫자를 하나씩 합성해 이어 붙일 때 그대로 쓰면
+    사이가 너무 벌어지므로, 잘라 낸 뒤 정해 둔 길이의 쉼을 넣는다."""
+    x = np.asarray(x, dtype=np.float32)
+    n = max(1, int(rate * 0.01))                               # 10ms 창
+    frames = len(x) // n
+    if frames < 3:
+        return x
+    e = np.sqrt(np.mean(x[: frames * n].reshape(frames, n) ** 2, axis=1) + 1e-12)
+    thr = max(floor, float(e.max()) * rel)
+    idx = np.where(e >= thr)[0]
+    if len(idx) == 0:
+        return x[:0]
+    pad = int(rate * pad_ms / 1000)
+    return x[max(0, idx[0] * n - pad): min(len(x), (idx[-1] + 1) * n + pad)]
+
